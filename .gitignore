@@ -1,0 +1,18 @@
+# Built by Build.ps1
+/MDReader.exe
+/lib/MDReader.Native.dll
+/app/mdreader.ico
+
+# Microsoft WebView2 SDK, fetched by Get-Dependencies.ps1
+/lib/Microsoft.Web.WebView2.*.dll
+/lib/WebView2Loader.dll
+
+# Anything else compiled or machine-specific
+*.exe
+*.dll
+*.pdb
+*.log
+settings.json
+.claude/settings.local.json
+Thumbs.db
+desktop.ini
