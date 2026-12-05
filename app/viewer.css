@@ -234,6 +234,8 @@ button { font: inherit; color: inherit; }
 .text-btn { font-size: 14.5px; font-weight: 600; letter-spacing: -.02em; }
 .text-btn small { font-size: 11px; font-weight: 600; margin-left: 1px; }
 .app.no-doc .doc-only { opacity: .32; pointer-events: none; }
+/* A web document cannot be edited; it gets an "open in browser" button in the same place. */
+.app.web-doc .local-only, .app:not(.web-doc) .web-only { display: none; }
 
 /* Dropdown menu (theme picker) */
 .menu-wrap { position: relative; display: flex; }
@@ -268,6 +270,27 @@ button { font: inherit; color: inherit; }
 .menu-item[aria-checked="true"] { font-weight: 600; }
 .menu-item .ico { width: 15px; height: 15px; margin-left: auto; color: var(--accent); visibility: hidden; }
 .menu-item[aria-checked="true"] .ico { visibility: visible; }
+/* Web address box (same frame as the menu) */
+.url-box { width: min(440px, calc(100vw - 40px)); padding: 12px; }
+.url-label { display: block; font-weight: 600; margin: 0 2px 8px; }
+.url-row { display: flex; gap: 8px; }
+.url-row input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  user-select: text;
+}
+.url-row input::placeholder { color: var(--faint); }
+.url-row input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.url-row .btn { padding: 0 16px; }
+.url-hint { margin: 8px 2px 0; color: var(--muted); font-size: 12px; }
+.url-hint.error { color: var(--caution); font-weight: 600; }
 .swatch { width: 18px; height: 18px; flex: none; border-radius: 50%; border: 1px solid var(--border-strong); }
 .swatch-auto { background: conic-gradient(#ffffff 0 50%, #16181d 50% 100%); }
 .swatch-light { background: linear-gradient(135deg, #ffffff 50%, #2459d6 50%); }
@@ -517,7 +540,7 @@ button { font: inherit; color: inherit; }
 .welcome-mark rect { fill: var(--accent); stroke: none; }
 .welcome h1 { font: 650 26px var(--font-display); margin: 18px 0 6px; letter-spacing: -.015em; }
 .welcome p { color: var(--muted); font-size: 14.5px; margin: 0 0 22px; }
-.welcome-actions { display: flex; justify-content: center; gap: 10px; }
+.welcome-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
 .btn { padding: 8px 18px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-raised); font-weight: 600; cursor: pointer; }
 .btn:hover { background: var(--hover); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }

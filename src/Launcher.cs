@@ -37,8 +37,12 @@ internal static class Program
             cmd.Append(Quote(script));
             if (args.Length > 0 && args[0].Trim().Length > 0)
             {
-                // Resolve here so a relative path is taken from the caller's folder, not ours.
-                cmd.Append(" -Path ").Append(Quote(Path.GetFullPath(args[0])));
+                string target = args[0].Trim();
+                bool web = target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                        || target.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+                // A web address goes through as it is. A path is resolved here, so a relative one is
+                // taken from the caller's folder, not ours.
+                cmd.Append(" -Path ").Append(Quote(web ? target : Path.GetFullPath(target)));
             }
 
             ProcessStartInfo psi = new ProcessStartInfo(pwsh, cmd.ToString());
@@ -82,7 +86,8 @@ internal static class Program
         return null;
     }
 
-    // Windows paths cannot contain quotes; only a trailing backslash needs care.
+    // Windows paths cannot contain quotes, and a web address has them encoded as %22; only a trailing
+    // backslash needs care.
     private static string Quote(string value)
     {
         string v = value.Replace("\"", "");

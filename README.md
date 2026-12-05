@@ -1,7 +1,8 @@
 # MD Reader
 
 A standalone window for reading markdown files: rendered text, a table of contents, a folder
-sidebar with search, and automatic refresh when the file changes.
+sidebar with search, and automatic refresh when the file changes. It also reads markdown
+straight from the web, such as `https://example.com/readme.md`.
 
 It runs on Windows and Linux. Both use the same page inside the window (`app/`); each system has
 its own small host program that opens the window, reads files and converts markdown.
@@ -64,12 +65,27 @@ PASS / FAIL lines. The same report is saved in `~/.cache/mdreader/selftest/`.
 
 ```powershell
 & "C:\Tools\MD Reader\MDReader.exe" C:\notes\readme.md
+& "C:\Tools\MD Reader\MDReader.exe" https://example.com/readme.md
 ```
 
 ```bash
 mdreader ~/notes/readme.md      # a file
 mdreader ~/notes                # or a folder to browse
+mdreader https://example.com/readme.md
 ```
+
+### Web documents
+
+Click the globe button in the toolbar (or press `Ctrl+L`), paste the address of a markdown file
+and press Enter. A link dragged in from your browser, or given on the command line, works too.
+
+- Links in a web document to other `.md` files open in MD Reader; links to anything else open in
+  your browser. Links in your own files to web `.md` files also open in MD Reader.
+- A GitHub file page (`github.com/.../blob/...`) is fetched as the plain file behind it.
+- A web document cannot be edited, so the Edit button gives way to one that opens the page in
+  your browser.
+- A web document does not refresh by itself. Press `F5` to download it again.
+- Web addresses appear in the *Recent* list on the start page, alongside files.
 
 ### What is in the window
 
@@ -78,7 +94,7 @@ mdreader ~/notes                # or a folder to browse
 | Contents tab | Headings of the open file. Click to jump; the current section is highlighted as you scroll. |
 | Files tab | Markdown files in the same folder. Click folders to browse, the arrow to go up. |
 | Search box | Finds text in every markdown file in the listed folder and below. Click a hit to open the file at that spot. |
-| Toolbar | Back / forward, open, edit, text size, page width, theme, print, save as PDF. |
+| Toolbar | Back / forward, open a file, open a web address, edit (or open in browser), text size, page width, theme, print, save as PDF. |
 
 The page re-renders by itself within about a second of the file being saved, and keeps your place.
 The green dot beside the file name blinks when that happens.
@@ -88,6 +104,7 @@ The green dot beside the file name blinks when that happens.
 | Keys | Action |
 |:-----|:-------|
 | `Ctrl+O` | Open a file |
+| `Ctrl+L` | Open a web address |
 | `Ctrl+F` | Find in this page |
 | `Ctrl+Shift+F` | Search the folder |
 | `Ctrl+B` | Show or hide the sidebar |
@@ -95,6 +112,7 @@ The green dot beside the file name blinks when that happens.
 | `Ctrl+P` | Print |
 | `Ctrl` + `+` / `-` / `0` | Zoom in, out, reset |
 | `Alt+Left` / `Alt+Right` | Back / forward |
+| `F5` | Reload (downloads a web document again) |
 | `Esc` | Clear search highlights |
 
 ## How it works
@@ -127,6 +145,14 @@ and `~/.config/mdreader` on Linux.
 
 - Nothing listens on the network. The page and the host program talk only through the web
   view's own message channel.
+- Web documents are downloaded by the host program, never by the page, and only when you ask for
+  one. No cookies are kept or sent, no sign-in details are offered (on Windows, not even your
+  Windows account), redirects are followed at most 5 times and never from `https` down to `http`,
+  and anything over 8 MB, not text, or a normal web page (HTML) is refused. The request names
+  itself `MDReader/<version>` and carries nothing else about you.
+- A web document gets the same cleaning as a local file, and more: it cannot link to or show
+  anything on your computer. Links and images that point at local files are removed, and the host
+  program refuses local files while a web document is showing.
 - Markdown can contain raw HTML. It is rebuilt from an allowlist before display, and the page's
   content security policy blocks any script that is not part of MD Reader itself.
 - Links to web pages open in your normal browser. Links to other markdown or text files open in

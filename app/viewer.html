@@ -32,8 +32,24 @@
       <button class="icon-btn" id="mdr-btn-open" type="button" title="Open a file (Ctrl+O)">
         <svg class="ico" viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
       </button>
-      <button class="icon-btn doc-only" id="mdr-btn-edit" type="button" title="Edit this file (Ctrl+E)">
+      <div class="menu-wrap">
+        <button class="icon-btn" id="mdr-btn-web" type="button" title="Open a web address (Ctrl+L)" aria-haspopup="dialog" aria-expanded="false">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.3 2.4 3.5 5.2 3.5 8.5s-1.2 6.1-3.5 8.5c-2.3-2.4-3.5-5.2-3.5-8.5s1.2-6.1 3.5-8.5z"/></svg>
+        </button>
+        <div class="menu url-box" id="mdr-url-box" role="dialog" aria-label="Open a web address" hidden>
+          <label class="url-label" for="mdr-url-input">Web address of a markdown file</label>
+          <div class="url-row">
+            <input id="mdr-url-input" type="text" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://example.com/readme.md">
+            <button class="btn primary" id="mdr-url-go" type="button">Open</button>
+          </div>
+          <div class="url-hint" id="mdr-url-hint"></div>
+        </div>
+      </div>
+      <button class="icon-btn doc-only local-only" id="mdr-btn-edit" type="button" title="Edit this file (Ctrl+E)">
         <svg class="ico" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/></svg>
+      </button>
+      <button class="icon-btn web-only" id="mdr-btn-browser" type="button" title="Open this page in your web browser">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M14 4.5h5.5V10"/><path d="M19.5 4.5L11 13"/><path d="M17.5 14v3.5a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2H10"/></svg>
       </button>
       <span class="tb-sep"></span>
       <button class="icon-btn text-btn" id="mdr-btn-smaller" type="button" title="Smaller text">A<small>&minus;</small></button>
@@ -102,10 +118,11 @@
     <section class="welcome" id="mdr-welcome">
       <svg class="welcome-mark" viewBox="0 0 64 64"><rect x="3" y="3" width="58" height="58" rx="14"/><path d="M14 43V22l9 12 9-12v21"/><path d="M45 22v20"/><path d="M37 34l8 9 8-9"/></svg>
       <h1>MD Reader</h1>
-      <p>Open a markdown file to read it, or drop one onto this window.</p>
+      <p>Open a markdown file or web address to read it, or drop one onto this window.</p>
       <div class="welcome-actions">
         <button class="btn primary" id="mdr-welcome-open" type="button">Open file</button>
         <button class="btn" id="mdr-welcome-folder" type="button">Browse a folder</button>
+        <button class="btn" id="mdr-welcome-web" type="button">Open web address</button>
       </div>
       <div class="recent" id="mdr-recent" hidden>
         <h2>Recent</h2>

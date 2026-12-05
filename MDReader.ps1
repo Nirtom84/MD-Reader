@@ -6,10 +6,13 @@
     Converts markdown with the Markdig engine that ships with PowerShell 7 and shows it in a
     WebView2 window (app\viewer.html). Nothing listens on the network: the page and this script
     talk only through WebView2 messages, and the two host names below never leave this process.
+    Web documents are downloaded here (no cookies, no Windows sign-in) and shown like local files.
 .EXAMPLE
     pwsh -NoProfile -File MDReader.ps1 C:\notes\readme.md
 .EXAMPLE
     pwsh -NoProfile -File MDReader.ps1 C:\notes        # browse a folder
+.EXAMPLE
+    pwsh -NoProfile -File MDReader.ps1 https://example.com/readme.md
 #>
 [CmdletBinding()]
 param(
@@ -24,7 +27,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$script:Version      = '1.1.0'
+$script:Version      = '1.2.0'
 $script:AppDir       = Join-Path $PSScriptRoot 'app'
 $script:LibDir       = Join-Path $PSScriptRoot 'lib'
 $script:DataDir      = Join-Path $env:LOCALAPPDATA 'MDReader'
@@ -33,7 +36,11 @@ $script:SettingsFile = Join-Path $script:DataDir 'settings.json'
 $script:AppHost      = 'mdreader.example'   # serves app\ (the viewer page itself)
 $script:FileHost     = 'mdfile.example'     # serves images that sit next to the open document
 $script:Core         = $null
-$script:Current      = $null                # @{ Path; Stamp; Missing }
+$script:Current      = $null                # @{ Path; Stamp; Missing } for a file, @{ Path; Web = $true } for a web document
+$script:WebPending   = $null                # the download in progress: @{ Task; Cts; Url; Anchor; Find; HitIndex; Nav }
+$script:Http         = $null
+$script:WebTimeoutSec = 20
+$script:MaxDocBytes  = 8MB
 $script:ListDir      = $null
 $script:ListStamp    = 0
 $script:PendingStamp = $null
@@ -130,6 +137,30 @@ function Get-Editor {
     Join-Path $env:WINDIR 'System32\notepad.exe'
 }
 
+function Test-Bom {
+    param([byte[]]$Bytes)
+    ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) -or
+    ($Bytes.Length -ge 2 -and (($Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) -or ($Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF)))
+}
+
+function ConvertFrom-TextBytes {
+    param([byte[]]$Bytes, [string]$Charset)
+    # A byte order mark wins, then the character set a web server named, then UTF-8 with an ANSI fallback.
+    if ($Charset -and -not (Test-Bom $Bytes)) {
+        try {
+            $enc = [Text.Encoding]::GetEncoding($Charset.Trim('"', "'", ' '))
+            if ($enc.WebName -ne 'utf-8') { return $enc.GetString($Bytes) }
+        } catch { }
+    }
+    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes), [Text.Encoding]::UTF8, $true)
+    $text = $reader.ReadToEnd()
+    if ($text.IndexOf([char]0xFFFD) -ge 0) {
+        # Not valid UTF-8: most likely an old ANSI file.
+        try { $text = [Text.Encoding]::GetEncoding(1252).GetString($Bytes) } catch { }
+    }
+    $text
+}
+
 function Read-TextFile {
     param([string]$FilePath)
     # Shared read so a file that is being written (or is open in an editor) still loads.
@@ -139,13 +170,7 @@ function Read-TextFile {
         $fs.CopyTo($ms)
         $bytes = $ms.ToArray()
     } finally { $fs.Dispose() }
-    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8, $true)
-    $text = $reader.ReadToEnd()
-    if ($text.IndexOf([char]0xFFFD) -ge 0) {
-        # Not valid UTF-8: most likely an old ANSI file.
-        try { $text = [Text.Encoding]::GetEncoding(1252).GetString($bytes) } catch { }
-    }
-    $text
+    ConvertFrom-TextBytes $bytes
 }
 
 # Local path <-> https://mdfile.example/C:/dir/file  (UNC: /unc/server/share/dir/file)
@@ -188,8 +213,9 @@ function Send-Message {
 }
 
 function Send-Notice {
-    param([string]$Level, [string]$Text, [string]$RevealPath)
-    Send-Message @{ type = 'notice'; level = $Level; text = $Text; path = $RevealPath }
+    # RevealPath adds a "Show in folder" button to the message, Url an "Open in browser" button.
+    param([string]$Level, [string]$Text, [string]$RevealPath, [string]$Url)
+    Send-Message @{ type = 'notice'; level = $Level; text = $Text; path = $RevealPath; url = $Url }
 }
 
 function New-Response {
@@ -216,19 +242,22 @@ function New-MarkdownPipeline {
     $b.Build()
 }
 
+function Convert-Text {
+    param([string]$Text, [string]$Ext, [switch]$Markdown)
+    if ($Markdown -or $script:MarkdownExts.Contains($Ext)) {
+        $front = $null
+        $m = $script:FrontMatterRx.Match($Text)
+        if ($m.Success) { $front = $m.Groups[1].Value }
+        return @{ kind = 'markdown'; html = [Markdig.Markdown]::ToHtml($Text, $script:Pipeline, $null); front = $front }
+    }
+    $lang = [string]$script:CodeExts[$Ext]
+    $class = if ($lang) { " class=`"language-$lang`"" } else { '' }
+    @{ kind = 'code'; html = "<pre><code$class>" + [System.Net.WebUtility]::HtmlEncode($Text) + '</code></pre>'; front = $null }
+}
+
 function Convert-Document {
     param([string]$FilePath)
-    $text = Read-TextFile $FilePath
-    $ext = [IO.Path]::GetExtension($FilePath)
-    if ($script:MarkdownExts.Contains($ext)) {
-        $front = $null
-        $m = $script:FrontMatterRx.Match($text)
-        if ($m.Success) { $front = $m.Groups[1].Value }
-        return @{ kind = 'markdown'; html = [Markdig.Markdown]::ToHtml($text, $script:Pipeline, $null); front = $front }
-    }
-    $lang = [string]$script:CodeExts[$ext]
-    $class = if ($lang) { " class=`"language-$lang`"" } else { '' }
-    @{ kind = 'code'; html = "<pre><code$class>" + [System.Net.WebUtility]::HtmlEncode($text) + '</code></pre>'; front = $null }
+    Convert-Text (Read-TextFile $FilePath) ([IO.Path]::GetExtension($FilePath))
 }
 
 function Open-Document {
@@ -239,6 +268,7 @@ function Open-Document {
         return
     }
     $doc = Convert-Document $fi.FullName
+    if (-not $Refresh) { Stop-WebDownload }   # a file chosen now wins over a slow download
     $script:Current = @{ Path = $fi.FullName; Stamp = "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)"; Missing = $false }
     $script:PendingStamp = $null
     $script:Form.Text = "$($fi.Name) - MD Reader"
@@ -249,6 +279,8 @@ function Open-Document {
         dir      = $fi.DirectoryName
         url      = ConvertTo-FileUrl $fi.FullName
         baseUrl  = ConvertTo-FileUrl $fi.DirectoryName -AsDirectory
+        fileRoot = "https://$($script:FileHost)"
+        web      = $false
         kind     = $doc.kind
         html     = $doc.html
         front    = $doc.front
@@ -266,6 +298,7 @@ function Open-Document {
 function Open-Target {
     param([string]$Target, [string]$Anchor, [string]$Find, [int]$HitIndex = 0, [string]$Nav = 'push')
     if (-not $Target) { return }
+    if (Test-WebAddress $Target) { Open-WebDocument -Url $Target -Anchor $Anchor -Find $Find -HitIndex $HitIndex -Nav $Nav; return }
     try { $full = [IO.Path]::GetFullPath($Target) } catch { Send-Notice 'error' "Not a valid path: $Target"; return }
     if ([IO.Directory]::Exists($full)) { Send-Files $full -Reveal; return }
     if (-not [IO.File]::Exists($full)) {
@@ -287,6 +320,194 @@ function Show-InExplorer {
     param([string]$Target)
     if ([IO.File]::Exists($Target)) { Start-Process -FilePath explorer.exe -ArgumentList "/select,`"$Target`"" }
     elseif ([IO.Directory]::Exists($Target)) { Start-Process -FilePath explorer.exe -ArgumentList "`"$Target`"" }
+}
+
+# ---------------------------------------------------------------- web documents
+# The page cannot fetch anything itself (its content security policy allows no connections), so
+# web documents are downloaded here and handed over like a local file, marked web = true. They are
+# never watched for changes; F5 downloads them again.
+
+function Test-WebAddress {
+    param([string]$Text)
+    $Text -match '^https?://[^/\s]'
+}
+
+function Test-WebDocument { [bool]($script:Current -and $script:Current.Web) }
+
+function Get-WebSite {
+    param([string]$Url)
+    try { ([Uri]$Url).Authority } catch { '' }
+}
+
+function Get-WebName {
+    param([string]$Url)
+    try {
+        $u = [Uri]$Url
+        $last = $u.AbsolutePath.TrimEnd('/').Split('/')[-1]
+        if ($last) { return [Uri]::UnescapeDataString($last) }
+        $u.Authority
+    } catch { $Url }
+}
+
+function Get-FetchUrl {
+    param([string]$Url)
+    # A GitHub file page is HTML; the same file as plain text is on raw.githubusercontent.com.
+    if ($Url -match '^https://github\.com/([^/?#]+)/([^/?#]+)/blob/([^?#]+)') {
+        return "https://raw.githubusercontent.com/$($Matches[1])/$($Matches[2])/$($Matches[3])"
+    }
+    $Url
+}
+
+function Get-HttpClient {
+    if (-not $script:Http) {
+        $h = [System.Net.Http.SocketsHttpHandler]::new()
+        $h.AllowAutoRedirect = $true         # never from https down to http
+        $h.MaxAutomaticRedirections = 5
+        $h.UseCookies = $false
+        $h.AutomaticDecompression = [System.Net.DecompressionMethods]::All
+        $h.ConnectTimeout = [TimeSpan]::FromSeconds(10)
+        # No Credentials set: Windows sign-in details are never offered to a web server.
+        $c = [System.Net.Http.HttpClient]::new($h)
+        $c.Timeout = [TimeSpan]::FromSeconds($script:WebTimeoutSec)
+        $c.MaxResponseContentBufferSize = $script:MaxDocBytes
+        $null = $c.DefaultRequestHeaders.UserAgent.TryParseAdd("MDReader/$($script:Version)")
+        $null = $c.DefaultRequestHeaders.Accept.TryParseAdd('text/markdown, text/x-markdown;q=0.9, text/plain;q=0.8, */*;q=0.5')
+        $script:Http = $c
+    }
+    $script:Http
+}
+
+function Stop-WebDownload {
+    $p = $script:WebPending
+    $script:WebPending = $null
+    if ($p) { try { $p.Cts.Cancel() } catch { } }
+}
+
+function Open-WebDocument {
+    param([string]$Url, [string]$Anchor, [string]$Find, [int]$HitIndex = 0, [string]$Nav = 'push')
+    $hash = $Url.IndexOf('#')
+    if ($hash -ge 0) {
+        if (-not $Anchor) { $Anchor = [Uri]::UnescapeDataString($Url.Substring($hash + 1)) }
+        $Url = $Url.Substring(0, $hash)
+    }
+    $u = $null
+    if (-not [Uri]::TryCreate((Get-FetchUrl $Url), [UriKind]::Absolute, [ref]$u) -or $u.Scheme -notin 'http', 'https' -or
+        $u.Host -in $script:AppHost, $script:FileHost) {
+        Send-Notice 'error' "Not a web address MD Reader can open: $Url"
+        return
+    }
+    Stop-WebDownload
+    $cts = [System.Threading.CancellationTokenSource]::new()
+    $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $u)
+    $task = (Get-HttpClient).SendAsync($req, $cts.Token)
+    $script:WebPending = @{ Task = $task; Cts = $cts; Url = $Url; Anchor = $Anchor; Find = $Find; HitIndex = $HitIndex; Nav = $Nav }
+    Send-Message @{ type = 'loading'; url = $Url; name = Get-WebName $Url }
+    $null = $task.ContinueWith([Action[System.Threading.Tasks.Task]] {
+            param($t)
+            try { Complete-WebDocument $t }
+            catch {
+                Write-Log "web: $_`n$($_.ScriptStackTrace)"
+                Send-WebFailure $_.Exception.Message
+            }
+        }, $script:UiScheduler)
+}
+
+function Get-ErrorText {
+    # .NET network errors often say only "see inner exception"; join the whole chain into one sentence.
+    param([Exception]$Exception)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        $m = ($e.Message -replace ',?\s*see inner exception\.?\s*$', '').Trim().TrimEnd('.')
+        if ($m -and -not $parts.Contains($m)) { $parts.Add($m) }
+    }
+    ($parts -join ': ') + '.'
+}
+
+function Send-WebFailure {
+    param([string]$Text, [string]$Url)
+    Send-Notice 'error' $Text -Url $Url
+    if ($TestOut) { Start-TestCapture }   # a test run has nothing else to wait for
+}
+
+function Complete-WebDocument {
+    param([System.Threading.Tasks.Task]$Task)
+    $p = $script:WebPending
+    if (-not $p -or -not [object]::ReferenceEquals($p.Task, $Task)) {
+        # Something else was opened in the meantime.
+        if ($Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { $Task.Result.Dispose() }
+        return
+    }
+    $script:WebPending = $null
+    $p.Cts.Dispose()
+    $site = Get-WebSite $p.Url
+
+    if ($Task.IsCanceled -or $Task.IsFaulted) {
+        $ex = if ($Task.Exception) { $Task.Exception.GetBaseException() } else { $null }
+        $text = if ($Task.IsCanceled -or $ex -is [System.Threading.Tasks.TaskCanceledException] -or $ex -is [TimeoutException]) {
+            "$site did not answer within $($script:WebTimeoutSec) seconds."
+        } elseif ($ex -and $ex.Message -match 'maximum buffer size') {
+            'That document is larger than 8 MB - too large to render.'
+        } else {
+            "Could not load from ${site}: $(Get-ErrorText $ex)"
+        }
+        Write-Log "web $($p.Url): $text"
+        Send-WebFailure $text
+        return
+    }
+
+    $resp = $Task.Result
+    try {
+        if (-not $resp.IsSuccessStatusCode) {
+            $code = [int]$resp.StatusCode
+            # (Redirects are followed up to 5 times; one still left over means a loop or a step down to http.)
+            Send-WebFailure $(if ($code -ge 300 -and $code -lt 400) { "$site redirected too many times, or from https to plain http." }
+                              else { '{0} answered {1} {2}.' -f $site, $code, $resp.ReasonPhrase })
+            return
+        }
+        $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()   # already buffered, so no wait
+        $final = $resp.RequestMessage.RequestUri                                 # after any redirects
+        $headers = $resp.Content.Headers
+        $utf16 = $bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))
+        if (-not $utf16 -and [Array]::IndexOf($bytes, [byte]0, 0, [Math]::Min($bytes.Length, 8000)) -ge 0) {
+            Send-WebFailure 'That address is not a text file.' $p.Url
+            return
+        }
+        $text = ConvertFrom-TextBytes $bytes $headers.ContentType.CharSet
+        if ($text -match '\A\s*(<!--[\s\S]*?-->\s*)*<(!doctype\s+html|html[\s>]|head[\s>])') {
+            Send-WebFailure 'That address is a web page, not a markdown file.' $p.Url
+            return
+        }
+        # Anything that is not a known code or text file type is read as markdown.
+        $ext = [IO.Path]::GetExtension($final.AbsolutePath)
+        $doc = Convert-Text $text $ext -Markdown:(-not $script:CodeExts.ContainsKey($ext))
+        $name = Get-WebName $final.AbsoluteUri
+        $modified = if ($headers.LastModified) { $headers.LastModified.UtcDateTime.ToString('o') } else { '' }   # PowerShell unwraps the nullable
+
+        $script:Current = @{ Path = $p.Url; Web = $true }
+        $script:PendingStamp = $null
+        $script:Form.Text = "$name - MD Reader"
+        Send-Message @{
+            type     = 'doc'
+            path     = $p.Url                 # as asked for: history, recent list and "open in browser" use it
+            name     = $name
+            dir      = ''
+            url      = $final.AbsoluteUri     # as downloaded: relative links and images resolve against it
+            baseUrl  = $final.AbsoluteUri
+            fileRoot = "https://$($script:FileHost)"
+            web      = $true
+            kind     = $doc.kind
+            html     = $doc.html
+            front    = $doc.front
+            modified = $modified
+            size     = $bytes.Length
+            refresh  = $false
+            nav      = $p.Nav
+            anchor   = $p.Anchor
+            find     = $p.Find
+            hitIndex = $p.HitIndex
+        }
+        if (-not $TestOut) { Add-Recent $p.Url }
+    } finally { $resp.Dispose() }
 }
 
 # ---------------------------------------------------------------- folder list and search
@@ -382,7 +603,7 @@ function Show-OpenDialog {
     $dlg = [System.Windows.Forms.OpenFileDialog]::new()
     $dlg.Title = 'Open markdown file'
     $dlg.Filter = 'Markdown (*.md;*.markdown;*.mdown;*.mkd;*.mdx)|*.md;*.markdown;*.mdown;*.mkd;*.mdx|Text files (*.txt;*.log)|*.txt;*.log|All files (*.*)|*.*'
-    if ($script:Current) { $dlg.InitialDirectory = [IO.Path]::GetDirectoryName($script:Current.Path) }
+    if ($script:Current -and -not (Test-WebDocument)) { $dlg.InitialDirectory = [IO.Path]::GetDirectoryName($script:Current.Path) }
     elseif ($script:ListDir) { $dlg.InitialDirectory = $script:ListDir }
     if ($dlg.ShowDialog($script:Form) -eq [System.Windows.Forms.DialogResult]::OK) { Open-Target $dlg.FileName }
     $dlg.Dispose()
@@ -405,8 +626,15 @@ function Save-Pdf {
         $dlg = [System.Windows.Forms.SaveFileDialog]::new()
         $dlg.Title = 'Save as PDF'
         $dlg.Filter = 'PDF document (*.pdf)|*.pdf'
-        $dlg.FileName = [IO.Path]::GetFileNameWithoutExtension($script:Current.Path) + '.pdf'
-        $dlg.InitialDirectory = [IO.Path]::GetDirectoryName($script:Current.Path)
+        if (Test-WebDocument) {
+            $base = [IO.Path]::GetFileNameWithoutExtension((Get-WebName $script:Current.Path))
+            foreach ($c in [IO.Path]::GetInvalidFileNameChars()) { $base = $base.Replace([string]$c, '_') }
+            $dlg.FileName = $(if ($base) { $base } else { 'web document' }) + '.pdf'
+            $dlg.InitialDirectory = if ($script:ListDir) { $script:ListDir } else { [Environment]::GetFolderPath('MyDocuments') }
+        } else {
+            $dlg.FileName = [IO.Path]::GetFileNameWithoutExtension($script:Current.Path) + '.pdf'
+            $dlg.InitialDirectory = [IO.Path]::GetDirectoryName($script:Current.Path)
+        }
         $ok = $dlg.ShowDialog($script:Form) -eq [System.Windows.Forms.DialogResult]::OK
         $script:PdfPath = $dlg.FileName
         $dlg.Dispose()
@@ -427,7 +655,8 @@ function Save-Pdf {
 
 function Send-Init {
     $recent = foreach ($p in @($script:Settings.recent)) {
-        if ($p -and [IO.File]::Exists($p)) { @{ path = $p; name = [IO.Path]::GetFileName($p); dir = [IO.Path]::GetDirectoryName($p) } }
+        if (Test-WebAddress $p) { @{ path = $p; name = Get-WebName $p; dir = Get-WebSite $p } }
+        elseif ($p -and [IO.File]::Exists($p)) { @{ path = $p; name = [IO.Path]::GetFileName($p); dir = [IO.Path]::GetDirectoryName($p) } }
     }
     Send-Message @{
         type    = 'init'
@@ -453,8 +682,14 @@ function Invoke-HostMessage {
             elseif ($TestOut) { Start-TestCapture }
         }
         'open' {
-            $target = if ($Msg.url) { ConvertFrom-FileUrl ([string]$Msg.url) } else { [string]$Msg.path }
-            if (-not $target) { Send-Notice 'error' 'That link does not point to a local file.'; return }
+            $url = [string]$Msg.url
+            $target = [string]$Msg.path
+            if ($url) {
+                $target = ConvertFrom-FileUrl $url
+                if ($target -and (Test-WebDocument)) { $target = $null }   # a web page never opens local files
+                elseif (-not $target -and (Test-WebAddress $url)) { $target = $url }
+            }
+            if (-not $target) { Send-Notice 'error' 'That link does not point to a file MD Reader can open.'; return }
             $nav = if ($Msg.nav) { [string]$Msg.nav } else { 'push' }
             Open-Target -Target $target -Anchor ([string]$Msg.anchor) -Find ([string]$Msg.find) -HitIndex ([int]$Msg.hitIndex) -Nav $nav
         }
@@ -464,8 +699,8 @@ function Invoke-HostMessage {
         'pick'       { Show-OpenDialog }
         'pickFolder' { Show-FolderDialog }
         'pdf'        { Save-Pdf }
-        'edit'       { if ($script:Current) { Start-Process -FilePath (Get-Editor) -ArgumentList "`"$($script:Current.Path)`"" } }
-        'reveal'     { $p = if ($Msg.path) { [string]$Msg.path } elseif ($script:Current) { $script:Current.Path }; if ($p) { Show-InExplorer $p } }
+        'edit'       { if ($script:Current -and -not (Test-WebDocument)) { Start-Process -FilePath (Get-Editor) -ArgumentList "`"$($script:Current.Path)`"" } }
+        'reveal'     { $p = if ($Msg.path) { [string]$Msg.path } elseif ($script:Current -and -not (Test-WebDocument)) { $script:Current.Path }; if ($p) { Show-InExplorer $p } }
         'pref' {
             if ([string]$Msg.theme -in 'auto', 'light', 'sepia', 'dark', 'matrix') {
                 $script:Settings.theme = [string]$Msg.theme
@@ -479,7 +714,7 @@ function Invoke-HostMessage {
 }
 
 function Invoke-WatchTick {
-    if ($script:Current) {
+    if ($script:Current -and -not (Test-WebDocument)) {
         $p = $script:Current.Path
         if ([IO.File]::Exists($p)) {
             $fi = [IO.FileInfo]::new($p)
@@ -559,7 +794,8 @@ function Initialize-Core {
                         $e.Response = New-Response $bytes 200 'OK' $headers
                         return
                     }
-                } elseif ($u.Host -eq $script:FileHost) {
+                } elseif ($u.Host -eq $script:FileHost -and -not (Test-WebDocument)) {
+                    # (While a web document is showing, nothing from this computer is served at all.)
                     $p = ConvertFrom-FileUrl $e.Request.Uri
                     if ($p) {
                         $mime = $script:ImageTypes[[IO.Path]::GetExtension($p).ToLowerInvariant()]
@@ -576,7 +812,8 @@ function Initialize-Core {
             }
         })
 
-    # The window only ever shows the viewer page. A file dropped onto it arrives here as a file:// navigation.
+    # The window only ever shows the viewer page. A file dropped onto it arrives here as a file:// navigation,
+    # a link dragged in from a browser as an http(s) one.
     $core.add_NavigationStarting({
             param($sender, $e)
             try {
@@ -584,6 +821,7 @@ function Initialize-Core {
                 if ($u.Scheme -eq 'https' -and $u.Host -eq $script:AppHost) { return }
                 $e.Cancel = $true
                 if ($u.IsFile) { Open-Target $u.LocalPath }
+                elseif ($u.Scheme -in 'http', 'https' -and $u.Host -ne $script:FileHost) { Open-Target $u.AbsoluteUri }
             } catch { $e.Cancel = $true; Write-Log "navigation: $_" }
         })
     $core.add_NewWindowRequested({ param($sender, $e) $e.Handled = $true })
@@ -640,7 +878,10 @@ try {
     $script:Settings = Read-Settings
     $script:Pipeline = New-MarkdownPipeline
     $script:FrontMatterRx = [regex]::new('\A---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\z)', [System.Text.RegularExpressions.RegexOptions]::Singleline)
-    if ($Path) { $script:StartPath = [IO.Path]::GetFullPath($Path.Trim('"'), (Get-Location).ProviderPath) }
+    if ($Path) {
+        $start = $Path.Trim('"')
+        $script:StartPath = if (Test-WebAddress $start) { $start } else { [IO.Path]::GetFullPath($start, (Get-Location).ProviderPath) }
+    }
 
     try { $null = [System.Windows.Forms.Application]::SetHighDpiMode([System.Windows.Forms.HighDpiMode]::PerMonitorV2) } catch { }
     [System.Windows.Forms.Application]::EnableVisualStyles()

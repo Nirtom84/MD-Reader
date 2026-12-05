@@ -4,29 +4,38 @@
 Shows the same viewer page as the Windows version (../app) in a GTK window with WebKitGTK, and
 converts markdown with markdown-it-py. Nothing listens on the network: the page and this program
 talk only through WebKit script messages, and the mdr:// addresses below never leave this process.
+Web documents are downloaded here (no cookies, nothing stored) and shown like local files.
 
-    mdreader notes/readme.md      open a file
-    mdreader notes                browse a folder
-    mdreader --self-test          check that everything works on this computer
+    mdreader notes/readme.md                   open a file
+    mdreader notes                             browse a folder
+    mdreader https://example.com/readme.md     open a web document
+    mdreader --self-test                       check that everything works on this computer
 """
 
 import argparse
+import codecs
 import html
 import json
 import os
 import re
 import shutil
 import signal
+import socket
+import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 import zlib
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import quote, unquote_to_bytes
+from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 HERE = Path(__file__).resolve().parent
 APP_DIR = HERE.parent / 'app'
 CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'mdreader'
@@ -68,6 +77,8 @@ CSP = ("default-src 'none'; script-src mdr:; style-src mdr:; img-src mdr: https:
 THEMES = ('auto', 'light', 'sepia', 'dark', 'matrix')
 PAGE_PREFS = ('font', 'wide', 'sidebar', 'sidebarWidth', 'tab', 'sort', 'frontOpen')
 MAX_FILE_BYTES = 8 * 1024 * 1024
+WEB_TIMEOUT = 20
+WEB_ACCEPT = 'text/markdown, text/x-markdown;q=0.9, text/plain;q=0.8, */*;q=0.5'
 
 _echo_log = False
 
@@ -113,26 +124,39 @@ def save_settings(settings):
         log('settings not saved: {}'.format(ex))
 
 
-def read_text_file(path):
-    with open(path, 'rb') as f:
-        data = f.read()
+def decode_text(data, charset=None):
+    """A byte order mark wins, then the character set a web server named, then UTF-8 with a Windows fallback."""
     if data.startswith(b'\xef\xbb\xbf'):
         return data[3:].decode('utf-8', 'replace')
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
         return data.decode('utf-16', 'replace')
+    if charset:
+        try:
+            if codecs.lookup(charset.strip('"\' ')).name != 'utf-8':
+                return data.decode(charset.strip('"\' '), 'replace')
+        except LookupError:
+            pass
     try:
         return data.decode('utf-8')
     except UnicodeDecodeError:
         return data.decode('cp1252', 'replace')   # most likely an old Windows text file
 
 
+def read_text_file(path):
+    with open(path, 'rb') as f:
+        return decode_text(f.read())
+
+
+def bytes_look_like_text(head):
+    return head.startswith((b'\xff\xfe', b'\xfe\xff')) or b'\0' not in head
+
+
 def looks_like_text(path):
     try:
         with open(path, 'rb') as f:
-            head = f.read(4096)
+            return bytes_look_like_text(f.read(4096))
     except OSError:
         return False
-    return head.startswith((b'\xff\xfe', b'\xfe\xff')) or b'\0' not in head
 
 
 def iso_time(timestamp):
@@ -391,15 +415,145 @@ def markdown():
     return _markdown
 
 
-def convert_document(path):
-    text = read_text_file(path)
-    ext = os.path.splitext(path)[1].lower()
-    if ext in MARKDOWN_EXTS:
+def convert_text(text, ext, as_markdown=None):
+    if as_markdown or (as_markdown is None and ext in MARKDOWN_EXTS):
         body, front = markdown().render(text)
         return {'kind': 'markdown', 'html': body, 'front': front}
     lang = CODE_EXTS.get(ext, '')
     cls = ' class="language-{}"'.format(lang) if lang else ''
     return {'kind': 'code', 'html': '<pre><code{}>{}</code></pre>'.format(cls, html.escape(text, quote=False)), 'front': None}
+
+
+def convert_document(path):
+    return convert_text(read_text_file(path), os.path.splitext(path)[1].lower())
+
+
+# ------------------------------------------------------------------ web documents
+# The page cannot fetch anything itself (its content security policy allows no connections), so web
+# documents are downloaded here, on a worker thread, and handed over like a local file marked
+# web: true. They are never watched for changes; F5 downloads them again.
+
+HTML_PAGE_RX = re.compile(r'\A\s*(?:<!--.*?-->\s*)*<(?:!doctype\s+html|html[\s>]|head[\s>])', re.I | re.S)
+
+
+class WebError(Exception):
+    """A download that failed, worded for the person reading. offer_browser adds an "Open in browser" button."""
+
+    def __init__(self, message, offer_browser=False):
+        super().__init__(message)
+        self.offer_browser = offer_browser
+
+
+def is_web_address(text):
+    return isinstance(text, str) and re.match(r'https?://[^/\s]', text, re.I) is not None
+
+
+def web_site(url):
+    try:
+        return urlsplit(url).netloc.rsplit('@', 1)[-1]
+    except ValueError:
+        return ''
+
+
+def web_name(url):
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    last = parts.path.rstrip('/').rsplit('/', 1)[-1]
+    return unquote(last) if last else web_site(url)
+
+
+def fetch_address(url):
+    """A GitHub file page is HTML; the same file as plain text is on raw.githubusercontent.com."""
+    m = re.match(r'https://github\.com/([^/?#]+)/([^/?#]+)/blob/([^?#]+)', url)
+    return 'https://raw.githubusercontent.com/{}/{}/{}'.format(*m.groups()) if m else url
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Follows at most 5 redirects, only to http(s), and never from https down to plain http."""
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlsplit(req.full_url).scheme.lower(), urlsplit(newurl).scheme.lower()
+        if new not in ('http', 'https') or (old == 'https' and new == 'http'):
+            raise WebError('{} redirected to an address MD Reader will not follow: {}'.format(web_site(req.full_url), newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _web_opener(host):
+    # Built by hand rather than with build_opener() so there are no file:, ftp: or data: handlers,
+    # and no cookie handling at all. A proxy from the environment is used, except for this computer.
+    host = (host or '').lower()
+    loopback = host in ('localhost', '::1') or host.startswith('127.')
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler({} if loopback else None), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
+                    urllib.request.HTTPSHandler(context=ssl.create_default_context()), _Redirects(),
+                    urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
+
+
+def _reason(error):
+    return str(getattr(error, 'strerror', None) or getattr(error, 'reason', None) or error)
+
+
+def fetch_web(url, timeout=WEB_TIMEOUT):
+    """Downloads a web document: (final address, bytes, charset, Last-Modified). Raises WebError."""
+    site = web_site(url)
+    req = urllib.request.Request(fetch_address(url), headers={'User-Agent': 'MDReader/' + VERSION, 'Accept': WEB_ACCEPT})
+    late = WebError('{} did not answer within {} seconds.'.format(site, timeout))
+    try:
+        with _web_opener(urlsplit(req.full_url).hostname).open(req, timeout=timeout) as resp:
+            data = resp.read(MAX_FILE_BYTES + 1)
+            final = resp.geturl()
+            charset = resp.headers.get_content_charset()
+            modified = resp.headers.get('Last-Modified') or ''
+    except WebError:
+        raise
+    except urllib.error.HTTPError as ex:
+        if 300 <= ex.code < 400:
+            raise WebError('{} redirected too many times.'.format(site))
+        raise WebError('{} answered {} {}.'.format(site, ex.code, ex.reason))
+    except urllib.error.URLError as ex:
+        if isinstance(ex.reason, socket.timeout):
+            raise late
+        raise WebError('Could not load from {}: {}.'.format(site, _reason(ex.reason).rstrip('.')))
+    except socket.timeout:
+        raise late
+    except Exception as ex:
+        raise WebError('Could not load from {}: {}.'.format(site, _reason(ex).rstrip('.')))
+    if len(data) > MAX_FILE_BYTES:
+        raise WebError('That document is larger than 8 MB - too large to render.')
+    return final, data, charset, modified
+
+
+def http_date_iso(value):
+    try:
+        moment = parsedate_to_datetime(value)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+    except (TypeError, ValueError, IndexError):
+        return ''
+
+
+def web_document(url, final, data, charset=None, modified=''):
+    """The fields of a 'doc' message for a downloaded document. Raises WebError for things that are not text."""
+    if not bytes_look_like_text(data[:8000]):
+        raise WebError('That address is not a text file.', offer_browser=True)
+    text = decode_text(data, charset)
+    if HTML_PAGE_RX.match(text):
+        raise WebError('That address is a web page, not a markdown file.', offer_browser=True)
+    # Anything that is not a known code or text file type is read as markdown.
+    ext = os.path.splitext(unquote(urlsplit(final).path))[1].lower()
+    doc = convert_text(text, ext, as_markdown=ext not in CODE_EXTS)
+    doc.update({
+        'type': 'doc', 'path': url, 'name': web_name(final), 'dir': '',
+        'url': final, 'baseUrl': final, 'fileRoot': FILE_ROOT, 'web': True,   # path as asked for, url as downloaded
+        'modified': http_date_iso(modified) if modified else '', 'size': len(data),
+    })
+    return doc
 
 
 # ------------------------------------------------------------------ folder list and search
@@ -547,11 +701,14 @@ class App:
         if test:
             self.settings['pagePrefs'] = {}  # a test run starts from the default layout
             self.settings['theme'] = 'light'
-        self.current = None                  # {'path', 'stamp', 'missing'}
+        self.current = None                  # {'path', 'stamp', 'missing'}, plus 'web': True for a web document
+        self.web_job = 0                     # bumped by every document open; a download finishing late is dropped
         self.list_dir = None
         self.list_stamp = 0
         self.pending_stamp = None
-        self.start_path = os.path.abspath(args.path) if args.path else None
+        self.start_path = None
+        if args.path:
+            self.start_path = args.path if is_web_address(args.path) else os.path.abspath(args.path)
         self.system_dark = False
         self.normal_size = None
         self.print_op = None
@@ -760,15 +917,20 @@ class App:
     def send(self, message):
         self.run_js('window.__mdrReceive && window.__mdrReceive(' + json.dumps(message) + ');')
 
-    def notice(self, level, text, reveal_path=None):
-        self.send({'type': 'notice', 'level': level, 'text': text, 'path': reveal_path})
+    def notice(self, level, text, reveal_path=None, url=None):
+        """reveal_path adds a "Show in folder" button to the message, url an "Open in browser" button."""
+        self.send({'type': 'notice', 'level': level, 'text': text, 'path': reveal_path, 'url': url})
+
+    def showing_web(self):
+        return bool(self.current and self.current.get('web'))
 
     def on_scheme_request(self, request, *_):
         """Answers every mdr:// request from disk. Nothing here reaches the network."""
         uri = ''
         try:
             uri = request.get_uri()
-            found = read_resource(uri)
+            # While a web document is showing, nothing from this computer is served at all.
+            found = None if self.showing_web() and uri.startswith(FILE_ROOT + '/') else read_resource(uri)
         except Exception as ex:
             log('resource {}: {}'.format(uri, ex))
             found = None
@@ -811,9 +973,16 @@ class App:
             if self.test:
                 self.test.on_ready()
         elif kind == 'open':
-            target = path_from_url(msg['url']) if msg.get('url') else msg.get('path')
+            url = msg.get('url')
+            target = msg.get('path')
+            if url:
+                target = path_from_url(url)
+                if target and self.showing_web():
+                    target = None            # a web page never opens local files
+                elif not target and is_web_address(url):
+                    target = url
             if not target:
-                self.notice('error', 'That link does not point to a local file.')
+                self.notice('error', 'That link does not point to a file MD Reader can open.')
                 return
             self.open_target(str(target), str(msg.get('anchor') or ''), str(msg.get('find') or ''),
                              int(msg.get('hitIndex') or 0), str(msg.get('nav') or 'push'))
@@ -836,7 +1005,7 @@ class App:
         elif kind == 'edit':
             self.edit_current()
         elif kind == 'reveal':
-            path = msg.get('path') or (self.current and self.current['path'])
+            path = msg.get('path') or (self.current and not self.showing_web() and self.current['path'])
             if path:
                 self.reveal(str(path))
         elif kind == 'pref':
@@ -874,15 +1043,29 @@ class App:
         save_settings(latest)
 
     def send_init(self):
-        recent = [{'path': p, 'name': os.path.basename(p), 'dir': os.path.dirname(p)}
-                  for p in self.settings.get('recent') or [] if isinstance(p, str) and os.path.isfile(p)]
+        recent = []
+        for p in self.settings.get('recent') or []:
+            if is_web_address(p):
+                recent.append({'path': p, 'name': web_name(p), 'dir': web_site(p)})
+            elif isinstance(p, str) and os.path.isfile(p):
+                recent.append({'path': p, 'name': os.path.basename(p), 'dir': os.path.dirname(p)})
         self.send({'type': 'init', 'version': VERSION, 'editor': self.editor_label(),
                    'recent': [] if self.test else recent, 'pagePrefs': self.settings.get('pagePrefs') or {}})
+
+    def remember(self, path):
+        if self.test:
+            return
+        on_disk = read_settings().get('recent') or []
+        self.settings['recent'] = ([path] + [p for p in on_disk if p and p != path])[:12]
+        self.persist('recent')
 
     # ---- documents
 
     def open_target(self, target, anchor='', find='', hit_index=0, nav='push'):
         if not target:
+            return
+        if is_web_address(target):
+            self.open_web(target, anchor, find, hit_index, nav)
             return
         full = os.path.abspath(target)
         if os.path.isdir(full):
@@ -910,21 +1093,64 @@ class App:
             self.notice('error', '{} is {:,.0f} MB - too large to render.'.format(name, st.st_size / 1048576))
             return
         doc = convert_document(path)
+        if not refresh:
+            self.web_job += 1                # a file chosen now wins over a slow download
         self.current = {'path': path, 'stamp': '{}:{}'.format(st.st_mtime_ns, st.st_size), 'missing': False}
         self.pending_stamp = None
         self.win.set_title(name + ' - MD Reader')
         directory = os.path.dirname(path)
         self.send({
             'type': 'doc', 'path': path, 'name': name, 'dir': directory,
-            'url': file_url(path), 'baseUrl': file_url(directory, as_dir=True),
+            'url': file_url(path), 'baseUrl': file_url(directory, as_dir=True), 'fileRoot': FILE_ROOT, 'web': False,
             'kind': doc['kind'], 'html': doc['html'], 'front': doc['front'],
             'modified': iso_time(st.st_mtime), 'size': st.st_size, 'refresh': bool(refresh),
             'nav': nav, 'anchor': anchor, 'find': find, 'hitIndex': hit_index,
         })
-        if not refresh and not self.test:
-            on_disk = read_settings().get('recent') or []
-            self.settings['recent'] = ([path] + [p for p in on_disk if p and p != path])[:12]
-            self.persist('recent')
+        if not refresh:
+            self.remember(path)
+
+    def open_web(self, url, anchor='', find='', hit_index=0, nav='push'):
+        url, _, fragment = url.partition('#')
+        if fragment and not anchor:
+            anchor = unquote(fragment)
+        self.web_job += 1
+        job = self.web_job
+        self.send({'type': 'loading', 'url': url, 'name': web_name(url)})
+
+        def download():
+            try:
+                result = fetch_web(url), None
+            except WebError as ex:
+                result = None, ex
+            except Exception as ex:
+                result = None, WebError('Could not load {}: {}'.format(url, ex))
+            self.later(self.finish_web, job, url, anchor, find, hit_index, nav, result)
+
+        threading.Thread(target=download, name='mdreader-web', daemon=True).start()
+
+    def finish_web(self, job, url, anchor, find, hit_index, nav, result):
+        """Runs on the main loop once a download ends."""
+        if job != self.web_job:
+            return                           # something else was opened in the meantime
+        fetched, error = result
+        doc = None
+        if error is None:
+            try:
+                doc = web_document(url, *fetched)
+            except WebError as ex:
+                error = ex
+        if error is not None:
+            log('web {}: {}'.format(url, error))
+            self.notice('error', str(error), url=url if error.offer_browser else None)
+            if self.test:
+                self.test.on_web_failed(str(error))
+            return
+        self.current = {'path': url, 'web': True, 'stamp': None, 'missing': False}
+        self.pending_stamp = None
+        self.win.set_title(doc['name'] + ' - MD Reader')
+        doc.update({'refresh': False, 'nav': nav, 'anchor': anchor, 'find': find, 'hitIndex': hit_index})
+        self.send(doc)
+        self.remember(url)
 
     def send_files(self, directory, reveal=False):
         listing = list_folder(directory, reveal)
@@ -935,7 +1161,7 @@ class App:
     def on_watch_tick(self):
         try:
             cur = self.current
-            if cur:
+            if cur and not cur.get('web'):
                 path = cur['path']
                 if os.path.isfile(path):
                     st = os.stat(path)
@@ -958,7 +1184,7 @@ class App:
     # ---- actions
 
     def start_folder(self):
-        if self.current:
+        if self.current and not self.showing_web():
             return os.path.dirname(self.current['path'])
         return self.list_dir
 
@@ -1004,7 +1230,11 @@ class App:
             flt.add_pattern('*.pdf')
             dlg.add_filter(flt)
             dlg.set_do_overwrite_confirmation(True)
-            dlg.set_current_name(os.path.splitext(os.path.basename(self.current['path']))[0] + '.pdf')
+            if self.showing_web():
+                base = os.path.splitext(web_name(self.current['path']))[0].replace('/', '_').replace('\0', '_')
+            else:
+                base = os.path.splitext(os.path.basename(self.current['path']))[0]
+            dlg.set_current_name((base or 'web document') + '.pdf')
             target = dlg.get_filename() if dlg.run() == Gtk.ResponseType.ACCEPT else None
             dlg.destroy()
             if not target:
@@ -1064,7 +1294,7 @@ class App:
         return 'text editor'
 
     def edit_current(self):
-        if not self.current:
+        if not self.current or self.showing_web():
             return
         path = self.current['path']
         exe = self.find_editor()
@@ -1195,7 +1425,8 @@ class App:
         return False
 
     def on_decide_policy(self, _wv, decision, kind):
-        """The window only ever shows the viewer page. A dropped file arrives here as a file:// navigation."""
+        """The window only ever shows the viewer page. A dropped file arrives here as a file:// navigation,
+        a link dragged in from a browser as an http(s) one."""
         types = WebKit2.PolicyDecisionType
         if kind not in (types.NAVIGATION_ACTION, types.NEW_WINDOW_ACTION):
             return False
@@ -1211,6 +1442,8 @@ class App:
             path = Gio.File.new_for_uri(uri).get_path()
             if path:
                 self.later(self.open_target, path)
+        elif kind == types.NAVIGATION_ACTION and is_web_address(uri):
+            self.later(self.open_target, uri)
         return True
 
     def on_context_menu(self, _wv, menu, _event, _hit):
@@ -1339,6 +1572,36 @@ def write_sample_docs(folder):
     (folder / 'notes.txt').write_text('not markdown, so not listed or searched: snapshot\n', encoding='utf-8')
 
 
+def web_sample_doc(docs):
+    """A page for the self-test's web step: everything in it that points at this computer must be dropped."""
+    pic = docs / 'sub folder' / 'pic one.png'
+    other = docs / 'other.md'
+    return ('# Web sample\n\nServed by a test server on this computer.\n\n## Links\n\n'
+            '- [other note](other.md#second-part)\n'
+            '- [absolute local file](<{other}>)\n'
+            '- [file address]({other_file})\n'
+            '- <a href="{other_mdr}">local address</a>\n\n'
+            '![absolute local image](<{pic}>)\n\n'
+            '<img src="{pic_mdr}">\n\n'
+            '<script>window.__xss = 5</script>\n').format(
+                other=other, other_file=Path(other).as_uri(), other_mdr=file_url(str(other)),
+                pic=pic, pic_mdr=file_url(str(pic)))
+
+
+def start_test_server(folder):
+    """A web server on 127.0.0.1 for the self-test, so the web step needs no internet."""
+    import functools
+    import http.server
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=str(folder)))
+    threading.Thread(target=server.serve_forever, name='mdreader-selftest-web', daemon=True).start()
+    return server
+
+
 def basic_checks(with_gtk=True):
     """Checks that need no window. Returns ([(status, label, detail)], [facts about this system])."""
     results, facts = [], []
@@ -1377,6 +1640,16 @@ def basic_checks(with_gtk=True):
                 '' if md.has_footnotes else 'optional package mdit-py-plugins is not installed; footnotes show as plain text', optional=True)
         except Exception as ex:
             add(False, 'markdown: conversion runs', repr(ex))
+
+    try:
+        add(fetch_address('https://github.com/a/b/blob/main/x%20y.md?plain=1') == 'https://raw.githubusercontent.com/a/b/main/x%20y.md'
+            and web_name('https://x.example/docs/read%20me.md') == 'read me.md' and web_site('http://u@x.example:8080/a') == 'x.example:8080'
+            and is_web_address('https://x.example/a') and not is_web_address('/home/me/a.md')
+            and bool(HTML_PAGE_RX.match('\n<!DOCTYPE html>\n<html>')) and not HTML_PAGE_RX.match('<p align="center">x</p>\n# Title')
+            and decode_text(b'caf\xe9', 'iso-8859-1') == 'caf\u00e9' and decode_text('caf\u00e9'.encode('utf-8'), 'nonsense') == 'caf\u00e9',
+            'web addresses: helpers')
+    except Exception as ex:
+        add(False, 'web addresses: helpers', repr(ex))
 
     try:
         tricky = '/tmp/a b/100% #1?/\u00fc.md'
@@ -1431,7 +1704,7 @@ def print_report(results, facts, extra=(), title='self-test'):
 class SelfTest:
     """Drives the real window through a few steps and checks what the page reports back."""
 
-    STEPS = ('doc', 'link', 'search', 'theme')
+    STEPS = ('doc', 'link', 'search', 'theme', 'web')
 
     def __init__(self, out_dir, results, facts):
         self.out_dir = out_dir
@@ -1447,6 +1720,9 @@ class SelfTest:
         self.theme_seen = None
         self.pdf_error = 'not attempted'
         self.shot_ok = False
+        self.server = None
+        self.web_failed = None
+        self.web_capture = False
         self.done = False
         self.failed = 1
 
@@ -1475,6 +1751,15 @@ class SelfTest:
         if view == 'doc' and 'doc' not in self.snapshots and self.stage == 'waiting for the document':
             self.stage = 'doc'
             GLib.timeout_add(900, self.capture, 'doc')
+        elif view == 'doc' and self.stage == 'web' and not self.web_capture:
+            self.web_capture = True
+            GLib.timeout_add(700, self.capture, 'web')
+
+    def on_web_failed(self, text):
+        if self.stage == 'web' and not self.web_capture:
+            self.web_failed = text
+            self.web_capture = True
+            GLib.timeout_add(300, self.capture, 'web')
 
     def on_debug(self, tag, data):
         self.snapshots[tag] = data if isinstance(data, dict) else {}
@@ -1494,14 +1779,30 @@ class SelfTest:
                     'document.querySelector(".menu-item[data-choice=\\"matrix\\"]").click();')
             GLib.timeout_add(700, self.capture, 'theme')
         elif tag == 'theme':
-            self.stage = 'pdf'
-            self.pdf_error = 'no answer from the print system within 10 seconds'
-            GLib.timeout_add_seconds(10, self.finish)
-            try:
-                self.app.export_pdf()
-            except Exception as ex:
-                self.pdf_error = repr(ex)
-                GLib.timeout_add(300, self.finish)
+            self.step_web()
+        elif tag == 'web':
+            self.step_pdf()
+
+    def step_web(self):
+        """Opens a page through a web server on this computer, so no internet is needed."""
+        self.stage = 'web'
+        try:
+            (self.docs / 'web.md').write_text(web_sample_doc(self.docs), encoding='utf-8')
+            self.server = start_test_server(self.docs)
+            self.app.open_target('http://127.0.0.1:{}/web.md'.format(self.server.server_address[1]))
+        except Exception as ex:
+            self.problems.append('web step: {!r}'.format(ex))
+            self.step_pdf()
+
+    def step_pdf(self):
+        self.stage = 'pdf'
+        self.pdf_error = 'no answer from the print system within 10 seconds'
+        GLib.timeout_add_seconds(10, self.finish)
+        try:
+            self.app.export_pdf()
+        except Exception as ex:
+            self.pdf_error = repr(ex)
+            GLib.timeout_add(300, self.finish)
 
     def step_link(self):
         if 'link' not in self.snapshots and self.stage == 'screenshot':
@@ -1564,9 +1865,24 @@ class SelfTest:
         if t is not None:
             add(t.get('theme') == 'matrix' and self.theme_seen == 'matrix', 'window: theme menu',
                 'page {} / program {}'.format(t.get('theme'), self.theme_seen))
+        w = snap.get('web')
+        if w is not None:
+            ok = (not self.web_failed and w.get('web') is True and w.get('name') == 'web.md' and w.get('headings') == 2
+                  and str(w.get('docUrl') or '').startswith('http://127.0.0.1:'))
+            add(ok, 'window: web document opens (from a test server on this computer)',
+                '' if ok else self.web_failed or 'showing {} / web {} / headings {}'.format(w.get('name'), w.get('web'), w.get('headings')))
+            links = [x for x in (w.get('links') or []) if x]
+            sources = [i.get('src') for i in (w.get('images') or []) if i.get('src')]
+            local = [x for x in links + sources if not x.startswith(('http:', 'https:', 'other.md', '#'))]
+            add(not self.web_failed and 'other.md#second-part' in links and not local and not any(i.get('loaded') for i in w.get('images') or [])
+                and w.get('unsafe') == 0 and w.get('xssRan') is False,
+                'window: a web document cannot reach files on this computer',
+                'local addresses left in the page: ' + ', '.join(local) if local else '')
         for tag in self.STEPS[1:]:
             if tag not in snap and d is not None:
                 add(False, 'window: step "{}"'.format(tag), 'not reached')
+        if self.server is not None:
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
         pdf = self.out_dir / 'test.pdf'
         if 'theme' in snap:
             add(self.pdf_error is None and pdf.is_file() and pdf.stat().st_size > 1000, 'window: save as PDF', self.pdf_error or '')

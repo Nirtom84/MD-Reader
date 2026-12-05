@@ -10,6 +10,7 @@
   // Two hosts speak the same message protocol to this page:
   //   Windows  MDReader.ps1       WebView2    local files at https://mdfile.example/C:/dir/file
   //   Linux    linux/mdreader.py  WebKitGTK   local files at mdr://file/home/me/dir/file
+  // Web documents (https://site/notes.md) are downloaded by the host and arrive the same way, marked web: true.
   const webview = window.chrome && window.chrome.webview;
   const webkitHost = !webview && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mdr;
   const IS_WINDOWS = !!webview || (!webkitHost && /Windows/.test(navigator.userAgent));
@@ -36,6 +37,8 @@
     btnEdit: $('btn-edit'), btnSmaller: $('btn-smaller'), btnLarger: $('btn-larger'), btnWidth: $('btn-width'),
     btnTheme: $('btn-theme'), themeMenu: $('theme-menu'), btnPrint: $('btn-print'), btnPdf: $('btn-pdf'),
     btnUp: $('btn-up'), btnSort: $('btn-sort'), btnFolder: $('btn-folder'), resizer: $('resizer'),
+    btnWeb: $('btn-web'), urlBox: $('url-box'), urlInput: $('url-input'), urlGo: $('url-go'), urlHint: $('url-hint'),
+    btnBrowser: $('btn-browser'),
     recent: $('recent'), recentList: $('recent-list'),
     toast: $('toast'), toastText: $('toast-text'), toastAction: $('toast-action'),
   };
@@ -61,7 +64,7 @@
   };
 
   const state = {
-    doc: null, baseUrl: '', docUrl: '', localRoot: '',
+    doc: null, baseUrl: '', docUrl: '', localRoot: '', web: false, toastKind: '',
     listing: null, listDir: null,
     history: [], hIndex: -1, pendingIndex: null,
     headings: [], activeToc: -1, scrollRaf: 0,
@@ -96,8 +99,8 @@
     return svg;
   }
 
-  // File names are case-insensitive on Windows only.
-  const samePath = (a, b) => !!a && !!b && (IS_WINDOWS ? a.toLowerCase() === b.toLowerCase() : a === b);
+  // File names are case-insensitive on Windows only; web addresses never are.
+  const samePath = (a, b) => !!a && !!b && (IS_WINDOWS && !/^https?:/i.test(a) ? a.toLowerCase() === b.toLowerCase() : a === b);
 
   function formatDate(iso, long) {
     const d = new Date(iso);
@@ -110,8 +113,10 @@
     return long ? `${day}, ${time}` : day;
   }
 
+  // opts.kind 'loading' stays up until the document arrives (or something else replaces it).
   function toast(text, opts = {}) {
     clearTimeout(state.toastTimer);
+    state.toastKind = opts.kind || '';
     ui.toastText.textContent = text;
     ui.toast.classList.toggle('error', opts.level === 'error');
     ui.toastAction.hidden = !opts.action;
@@ -120,7 +125,14 @@
       ui.toastAction.onclick = () => { opts.action.run(); ui.toast.hidden = true; };
     }
     ui.toast.hidden = false;
-    state.toastTimer = setTimeout(() => { ui.toast.hidden = true; }, opts.action || opts.level === 'error' ? 7000 : 2600);
+    const ms = opts.kind === 'loading' ? 30000 : opts.action || opts.level === 'error' ? 7000 : 2600;
+    state.toastTimer = setTimeout(() => { ui.toast.hidden = true; state.toastKind = ''; }, ms);
+  }
+  function hideLoading() {
+    if (state.toastKind !== 'loading') return;
+    clearTimeout(state.toastTimer);
+    ui.toast.hidden = true;
+    state.toastKind = '';
   }
 
   function copyText(text) {
@@ -139,9 +151,14 @@
 
   // ------------------------------------------------------------ URLs
 
-  // state.localRoot is the scheme and host the current host serves local files from. It is taken
-  // from the document's own base URL, so nothing here is tied to one platform.
+  // state.localRoot is the scheme and host the current host serves local files from (sent with each
+  // document as fileRoot), so nothing here is tied to one platform.
   const isLocal = u => !!state.localRoot && u.protocol + '//' + u.host === state.localRoot;
+  const isWeb = u => (u.protocol === 'http:' || u.protocol === 'https:') && !isLocal(u);
+  // Web links MD Reader opens itself instead of handing them to the browser.
+  const MD_PATH = /\.(?:md|markdown|mdown|mkd|mdwn|mdx)$/i;
+  const isWebMarkdown = u => isWeb(u) && MD_PATH.test(u.pathname);
+  const anchorOf = u => { try { return decodeURIComponent(u.hash.slice(1)); } catch { return u.hash.slice(1); } };
 
   // An absolute path written into a document (C:\dir\x.png, \\server\share\x.png, /home/me/x.png).
   function localUrl(path) {
@@ -184,6 +201,7 @@
   // ------------------------------------------------------------ sanitizer
   // Markdown may contain raw HTML. Everything is rebuilt element by element from an allowlist,
   // so scripts, event handlers, frames, forms and odd URL schemes never reach the live page.
+  // A web document (state.web) may point at other web pages but never at files on this computer.
 
   const KEEP = new Set(('a abbr address article aside b bdi bdo blockquote br caption center cite code col colgroup dd del details dfn div dl dt em ' +
     'figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img input ins kbd li mark nav ol p pre q rp rt ruby s samp section small span strike ' +
@@ -232,9 +250,9 @@
         if (raw.startsWith('#')) out.setAttribute('href', raw);
         else if (raw) {
           const u = resolveUrl(raw, base);
-          if (u && (isLocal(u) || ['http:', 'https:', 'mailto:'].includes(u.protocol))) {
+          if (u && (isLocal(u) ? !state.web : isWeb(u) || u.protocol === 'mailto:')) {
             out.setAttribute('href', raw);
-            if (!isLocal(u)) out.classList.add('external');
+            if (!isLocal(u) && !isWebMarkdown(u)) out.classList.add('external');
             if (!out.title) out.title = isLocal(u) ? displayPath(u) : u.href;
           }
         }
@@ -248,7 +266,7 @@
         if (DATA_IMAGE.test(raw)) out.src = raw;
         else {
           const u = resolveUrl(raw, base);
-          if (u && (isLocal(u) || u.protocol === 'https:')) out.src = u.href;
+          if (u && (isLocal(u) ? !state.web : u.protocol === 'https:')) out.src = u.href;
         }
       } else if (tag === 'td' || tag === 'th') {
         const m = /text-align:\s*(left|right|center)/i.exec(node.getAttribute('style') || '');
@@ -476,10 +494,12 @@
     const isRefresh = m.refresh && same;
     if (!isRefresh) saveScroll();
 
+    state.web = !!m.web;
     state.baseUrl = m.baseUrl;
     state.docUrl = m.url;
-    const root = new URL(m.baseUrl);
-    state.localRoot = root.protocol + '//' + root.host;
+    if (m.fileRoot) state.localRoot = m.fileRoot;
+    else if (!state.web) { const root = new URL(m.baseUrl); state.localRoot = root.protocol + '//' + root.host; }
+    hideLoading();
 
     const frag = document.createDocumentFragment();
     const parsed = new DOMParser().parseFromString('<!doctype html><body>' + m.html, 'text/html');
@@ -497,6 +517,7 @@
     ui.content.hidden = false;
     ui.welcome.hidden = true;
     ui.app.classList.remove('no-doc');
+    ui.app.classList.toggle('web-doc', state.web);
 
     state.doc = { path: m.path, name: m.name, dir: m.dir, kind: m.kind };
     buildToc();
@@ -530,7 +551,8 @@
     onScroll();
 
     if (!isRefresh) {
-      if (!state.query) post({ type: 'list', dir: m.dir });
+      // A web document has no folder; the list keeps showing the last local one.
+      if (!state.query && m.dir) post({ type: 'list', dir: m.dir });
       else renderFileList();
       if (document.activeElement !== ui.search) sc.focus({ preventScroll: true });
     } else renderFileList();
@@ -545,7 +567,12 @@
       const words = (ui.content.textContent.match(/\S+/g) || []).length;
       parts.push(`${words.toLocaleString()} words`, `${Math.max(1, Math.round(words / 230))} min read`);
     }
-    parts.push('Modified ' + formatDate(m.modified, true));
+    if (m.web) {
+      let site = '';
+      try { site = new URL(m.url).host; } catch { /* no site to show */ }
+      if (site) parts.push('From ' + site);
+    }
+    if (m.modified) parts.push('Modified ' + formatDate(m.modified, true));
     ui.docMeta.textContent = parts.join('  \u00b7  ');
     ui.docMeta.title = m.path;
     document.title = m.name + ' - MD Reader';
@@ -848,6 +875,7 @@
   }
   const themeMenuOpen = () => !ui.themeMenu.hidden;
   function openThemeMenu(open, returnFocus) {
+    if (open && urlBoxOpen()) openUrlBox(false);
     ui.themeMenu.hidden = !open;
     ui.btnTheme.setAttribute('aria-expanded', String(open));
     ui.btnTheme.classList.toggle('on', open);
@@ -860,6 +888,47 @@
     window.__mdrTheme.apply(id);
     post({ type: 'pref', theme: id });
     syncThemeMenu();
+  }
+
+  // ------------------------------------------------------------ web address box
+
+  const URL_HINT = 'Any web address of a .md file. GitHub file pages work too.';
+  // Accepts what people paste or type: a full address, or one without https:// in front.
+  function webAddress(text) {
+    let v = (text || '').trim();
+    if (!v) return null;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = 'https://' + v;
+    try {
+      const u = new URL(v);
+      return isWeb(u) && u.hostname ? u : null;
+    } catch { return null; }
+  }
+  const urlBoxOpen = () => !ui.urlBox.hidden;
+  function openUrlBox(open, returnFocus) {
+    if (open && themeMenuOpen()) openThemeMenu(false);
+    ui.urlBox.hidden = !open;
+    ui.btnWeb.setAttribute('aria-expanded', String(open));
+    ui.btnWeb.classList.toggle('on', open);
+    if (open) {
+      ui.urlHint.textContent = URL_HINT;
+      ui.urlHint.classList.remove('error');
+      if (state.web && state.doc) ui.urlInput.value = state.doc.path;
+      ui.urlInput.focus();
+      ui.urlInput.select();
+    } else if (returnFocus) ui.btnWeb.focus();
+  }
+  function submitUrl() {
+    const u = webAddress(ui.urlInput.value);
+    if (!u) {
+      ui.urlHint.textContent = 'That is not a web address. It should look like https://example.com/readme.md';
+      ui.urlHint.classList.add('error');
+      ui.urlInput.focus();
+      return;
+    }
+    const anchor = anchorOf(u);
+    u.hash = '';
+    openUrlBox(false);
+    post({ type: 'open', url: u.href, anchor, nav: 'push' });
   }
 
   // ------------------------------------------------------------ host messages
@@ -892,10 +961,15 @@
       case 'doc': showDoc(m); break;
       case 'files': showFiles(m); break;
       case 'searchResults': if (m.id === state.searchSeq && state.query) showResults(m); break;
-      case 'notice':
+      case 'notice': {
         state.pendingIndex = null;
-        toast(m.text, { level: m.level, action: m.path ? { label: 'Show in folder', run: () => post({ type: 'reveal', path: m.path }) } : null });
+        let action = null;
+        if (m.path) action = { label: 'Show in folder', run: () => post({ type: 'reveal', path: m.path }) };
+        else if (m.url) action = { label: 'Open in browser', run: () => post({ type: 'external', url: m.url }) };
+        toast(m.text, { level: m.level, action });
         break;
+      }
+      case 'loading': toast(`Loading ${m.name || m.url}…`, { kind: 'loading' }); break;
     }
   }
 
@@ -915,14 +989,23 @@
     }
     const u = resolveUrl(raw, state.baseUrl);
     if (!u) return;
+    const full = u.href;
+    const anchor = anchorOf(u);
+    u.hash = '';
     if (isLocal(u)) {
-      let anchor = '';
-      try { anchor = decodeURIComponent(u.hash.slice(1)); } catch { anchor = u.hash.slice(1); }
-      u.hash = '';
+      if (state.web) return;   // the sanitizer already dropped these; never open local files from a web page
       if (urlPath(u) === urlPath(new URL(state.docUrl))) { if (anchor) scrollToAnchor(anchor); return; }
       post({ type: 'open', url: u.href, anchor, nav: 'push' });
-    } else if (['http:', 'https:', 'mailto:'].includes(u.protocol)) {
-      post({ type: 'external', url: u.href });
+    } else if (isWeb(u)) {
+      if (state.web) {
+        const here = new URL(state.docUrl);
+        here.hash = '';
+        if (u.href === here.href) { if (anchor) scrollToAnchor(anchor); return; }
+      }
+      if (isWebMarkdown(u)) post({ type: 'open', url: u.href, anchor, nav: 'push' });
+      else post({ type: 'external', url: full });
+    } else if (u.protocol === 'mailto:') {
+      post({ type: 'external', url: full });
     }
   });
   ui.content.addEventListener('auxclick', e => { if (e.target.closest('a')) e.preventDefault(); });
@@ -964,6 +1047,18 @@
   ui.btnForward.addEventListener('click', () => go(1));
   ui.btnOpen.addEventListener('click', () => post({ type: 'pick' }));
   ui.btnEdit.addEventListener('click', () => post({ type: 'edit' }));
+  ui.btnBrowser.addEventListener('click', () => { if (state.web && state.doc) post({ type: 'external', url: state.doc.path }); });
+  ui.btnWeb.addEventListener('click', () => openUrlBox(!urlBoxOpen()));
+  ui.urlGo.addEventListener('click', submitUrl);
+  ui.urlInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); submitUrl(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); openUrlBox(false, true); }
+  });
+  ui.urlInput.addEventListener('input', () => {
+    if (!ui.urlHint.classList.contains('error')) return;
+    ui.urlHint.textContent = URL_HINT;
+    ui.urlHint.classList.remove('error');
+  });
   ui.btnSmaller.addEventListener('click', () => applyFont(prefs.get('font', 16.5) - 1));
   ui.btnLarger.addEventListener('click', () => applyFont(prefs.get('font', 16.5) + 1));
   ui.btnWidth.addEventListener('click', () => applyWide(!ui.app.classList.contains('wide')));
@@ -986,7 +1081,8 @@
     if (next >= 0) { e.preventDefault(); items[next].focus(); }
   });
   document.addEventListener('pointerdown', e => {
-    if (themeMenuOpen() && !e.target.closest('.menu-wrap')) openThemeMenu(false);
+    if (themeMenuOpen() && !ui.btnTheme.parentElement.contains(e.target)) openThemeMenu(false);
+    if (urlBoxOpen() && !ui.btnWeb.parentElement.contains(e.target)) openUrlBox(false);
   });
   window.addEventListener('blur', () => { if (themeMenuOpen()) openThemeMenu(false); });
   ui.btnPrint.addEventListener('click', () => window.print());
@@ -998,6 +1094,7 @@
   ui.searchClear.addEventListener('click', () => { clearSearch(); ui.search.focus(); });
   $('welcome-open').addEventListener('click', () => post({ type: 'pick' }));
   $('welcome-folder').addEventListener('click', () => post({ type: 'pickFolder' }));
+  $('welcome-web').addEventListener('click', () => openUrlBox(true));
 
   ui.resizer.addEventListener('pointerdown', e => {
     e.preventDefault();
@@ -1019,13 +1116,19 @@
     const key = e.key.toLowerCase();
     if (e.ctrlKey && !e.altKey) {
       if (key === 'o') { e.preventDefault(); post({ type: 'pick' }); }
+      else if (key === 'l' && !e.shiftKey) { e.preventDefault(); openUrlBox(true); }
       else if (key === 'b') { e.preventDefault(); setSidebar(ui.app.classList.contains('no-sidebar')); }
-      else if (key === 'e') { e.preventDefault(); post({ type: 'edit' }); }
+      else if (key === 'e') {
+        e.preventDefault();
+        if (state.web) toast('A web document cannot be edited here. Use the browser button to see it on its site.');
+        else post({ type: 'edit' });
+      }
       else if (key === 'f' && e.shiftKey) { e.preventDefault(); setSidebar(true); selectTab('files', true); }
     } else if (e.altKey && key === 'arrowleft') { e.preventDefault(); go(-1); }
     else if (e.altKey && key === 'arrowright') { e.preventDefault(); go(1); }
     else if (key === 'escape') {
-      if (themeMenuOpen()) openThemeMenu(false, true);
+      if (urlBoxOpen()) openUrlBox(false, true);
+      else if (themeMenuOpen()) openThemeMenu(false, true);
       else if (document.activeElement === ui.search && ui.search.value) clearSearch();
       else clearHits();
     }
@@ -1036,6 +1139,7 @@
   });
   // A file dropped on the window. WebView2 can hand the File objects to its host, which sees their
   // real paths. Elsewhere the drop is left alone: it becomes a file:// navigation the host intercepts.
+  // A link dragged in from a browser always takes that route: an http(s) navigation the host opens.
   if (webview && webview.postMessageWithAdditionalObjects) {
     document.addEventListener('dragover', e => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
     document.addEventListener('drop', e => {
@@ -1078,6 +1182,10 @@
     host: webview ? 'webview2' : webkitHost ? 'webkitgtk' : 'none',
     cspActive: cspBlocksInlineScript(),
     localRoot: state.localRoot,
+    web: state.web,
+    docUrl: state.docUrl,
+    toast: ui.toast.hidden ? null : ui.toastText.textContent,
+    urlBox: urlBoxOpen() ? { value: ui.urlInput.value, hint: ui.urlHint.textContent } : null,
     view: ui.welcome.hidden ? 'doc' : 'welcome',
     name: ui.docName.textContent,
     meta: ui.docMeta.textContent,
