@@ -1,3 +1,8 @@
 * text=auto
 *.ps1 text eol=crlf
 *.ico binary
+
+# The Linux scripts must keep Unix line endings even when checked out on Windows.
+*.sh text eol=lf
+*.py text eol=lf
+*.svg text eol=lf

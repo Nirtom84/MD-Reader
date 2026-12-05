@@ -3,7 +3,10 @@
 A standalone window for reading markdown files: rendered text, a table of contents, a folder
 sidebar with search, and automatic refresh when the file changes.
 
-## Setting it up
+It runs on Windows and Linux. Both use the same page inside the window (`app/`); each system has
+its own small host program that opens the window, reads files and converts markdown.
+
+## Setting it up on Windows
 
 Needs Windows 10 or 11, PowerShell 7.2 or later, and the WebView2 runtime (built into
 Windows 11). The binaries are not kept in the repository, so a fresh copy needs three steps,
@@ -15,16 +18,57 @@ pwsh -File Build.ps1              # icon, launcher and helper, using the C# comp
 pwsh -File Install.ps1 -StartMenu # "Open with" entry and Start menu shortcut, current user only
 ```
 
+## Setting it up on Linux
+
+Needs Python 3, GTK 3, WebKitGTK and markdown-it-py, all from the distribution's own packages.
+Nothing is compiled. From this folder:
+
+```bash
+bash linux/install.sh
+```
+
+The script installs whichever of those packages are missing (the only step that uses `sudo`;
+it knows `dnf`, `apt` and `pacman`), then adds the `mdreader` command, a menu entry and an
+*Open with* entry for markdown files, for the current user only. Then check that everything
+works on that computer:
+
+```bash
+mdreader --self-test
+```
+
+That opens a window for a few seconds, walks it through a sample document, and prints a list of
+PASS / FAIL lines. The same report is saved in `~/.cache/mdreader/selftest/`.
+
+| Command | What it does |
+|:--------|:-------------|
+| `bash linux/install.sh --default` | Also makes MD Reader the default app for markdown files |
+| `bash linux/install.sh --no-deps` | Never installs packages, only reports what is missing |
+| `bash linux/uninstall.sh` | Removes the command, menu entry and icon (`--remove-data` also removes settings) |
+| `mdreader --check` | Lists the packages MD Reader needs and whether each is installed |
+| `mdreader --safe-rendering` | Draws without the GPU. Try this if the window stays blank |
+
+> [!NOTE]
+> A blank window is nearly always WebKitGTK's GPU drawing, most often with the NVIDIA driver.
+> If `--safe-rendering` fixes it, add `"safeRendering": true` to the settings file (see *Options*)
+> so the menu entry uses it too.
+
 ## Using it
 
-- **Open a file:** double-click `MDReader.exe`, or right-click a `.md` file and pick
-  *Open with > MD Reader*. Dropping a file onto the window also works.
-- **Make it the default:** right-click a `.md` file > *Open with* > *Choose another app* >
-  *MD Reader* > *Always*. Windows only lets you make that choice yourself.
+- **Open a file:** on Windows, double-click `MDReader.exe`; on Linux, pick *MD Reader* from the
+  application menu. Or right-click a `.md` file and pick *Open with > MD Reader*. Dropping a
+  file onto the window also works.
+- **Make it the default:** on Windows, right-click a `.md` file > *Open with* > *Choose another
+  app* > *MD Reader* > *Always* (Windows only lets you make that choice yourself). On Linux,
+  use `install.sh --default`, or your file manager's *Open with* dialog.
 - **From a terminal:**
 
 ```powershell
 & "C:\Tools\MD Reader\MDReader.exe" C:\notes\readme.md
+```
+
+```bash
+mdreader ~/notes/readme.md      # a file
+mdreader ~/notes                # or a folder to browse
 ```
 
 ### What is in the window
@@ -47,51 +91,65 @@ The green dot beside the file name blinks when that happens.
 | `Ctrl+F` | Find in this page |
 | `Ctrl+Shift+F` | Search the folder |
 | `Ctrl+B` | Show or hide the sidebar |
-| `Ctrl+E` | Edit the file (Notepad++ if installed, otherwise Notepad) |
+| `Ctrl+E` | Edit the file (Windows: Notepad++ if installed, otherwise Notepad. Linux: Kate, KWrite, gedit or the first other editor found) |
 | `Ctrl+P` | Print |
+| `Ctrl` + `+` / `-` / `0` | Zoom in, out, reset |
 | `Alt+Left` / `Alt+Right` | Back / forward |
 | `Esc` | Clear search highlights |
 
 ## How it works
 
-`MDReader.exe` is a tiny launcher that starts `MDReader.ps1` in PowerShell 7 with no console
-window. The script converts markdown with Markdig (the engine that ships with PowerShell 7) and
-shows the result in a WebView2 control, the same engine as Edge.
+The page in `app/` does the display work: it cleans the converted HTML, colours code, and builds
+the contents list, folder list and search results. The host program does everything that needs
+the computer: opening the window, reading files, converting markdown, watching for changes.
+The two talk by passing messages inside the window; the same messages on both systems.
 
 | Path | Purpose |
 |:-----|:--------|
-| `MDReader.ps1` | The program: window, markdown conversion, folder list, search, refresh, PDF |
-| `app\` | The page inside the window (`viewer.html`, `viewer.css`, `viewer.js`, `theme.js`) and the icon |
-| `lib\` | Created during setup: Microsoft's WebView2 SDK DLLs and a small helper DLL |
-| `Get-Dependencies.ps1` | Downloads the WebView2 SDK (pinned to v1.0.4370.26) and verifies it |
-| `src\` + `Build.ps1` | Source for the launcher and helper; `Build.ps1` rebuilds them and the icon |
-| `Install.ps1` / `Uninstall.ps1` | Add or remove the *Open with* entry (current user only) |
+| `app/` | The page inside the window (`viewer.html`, `viewer.css`, `viewer.js`, `theme.js`), shared by both systems |
+| `MDReader.ps1` | Windows host: WebView2 window (the engine in Edge), markdown converted with Markdig, which ships with PowerShell 7 |
+| `MDReader.exe` | Windows launcher, built by `Build.ps1`: starts `MDReader.ps1` with no console window |
+| `lib/` | Windows, created during setup: Microsoft's WebView2 SDK DLLs and a small helper DLL |
+| `Get-Dependencies.ps1` | Windows: downloads the WebView2 SDK (pinned to v1.0.4370.26) and verifies it |
+| `src/` + `Build.ps1` | Windows: source for the launcher and helper; `Build.ps1` rebuilds them and the icon |
+| `Install.ps1` / `Uninstall.ps1` | Windows: add or remove the *Open with* entry (current user only) |
+| `linux/mdreader.py` | Linux host: GTK window with WebKitGTK, markdown converted with markdown-it-py |
+| `linux/install.sh` / `uninstall.sh` | Linux: add or remove the command, menu entry and icon (current user only) |
 
-Settings, recent files and the web view cache live in `%LOCALAPPDATA%\MDReader`. Errors are
-written to `mdreader.log` in that folder.
+Settings, recent files and the log (`mdreader.log`) live in `%LOCALAPPDATA%\MDReader` on Windows
+and `~/.config/mdreader` on Linux.
 
 > [!NOTE]
-> The *Open with* entry stores the full path to `MDReader.exe`. If you move this folder, run
-> `Install.ps1` again.
+> The *Open with* entry on Windows and the `mdreader` command on Linux store the full path to
+> this folder. If you move the folder, run the install script again.
 
 ## Safety notes
 
-- Nothing listens on the network. The page and the script talk through WebView2 messages only.
+- Nothing listens on the network. The page and the host program talk only through the web
+  view's own message channel.
 - Markdown can contain raw HTML. It is rebuilt from an allowlist before display, and the page's
   content security policy blocks any script that is not part of MD Reader itself.
 - Links to web pages open in your normal browser. Links to other markdown or text files open in
-  MD Reader. Links to anything else are only *shown* in File Explorer, never run.
+  MD Reader. Links to anything else are only *shown* in the file manager, never run.
 - Images load from the document's folder or over `https`. A page with remote images will contact
   that site when opened, the same as viewing it in a browser.
+- On Linux the web view keeps no cookies, cache or site data on disk, and runs inside
+  WebKitGTK's process sandbox.
 
 ## Options
 
-Edit `%LOCALAPPDATA%\MDReader\settings.json` while MD Reader is closed:
+Edit the settings file while MD Reader is closed: `%LOCALAPPDATA%\MDReader\settings.json` on
+Windows, `~/.config/mdreader/settings.json` on Linux.
 
 ```json
 { "theme": "auto", "editor": "C:\\Program Files\\Notepad++\\notepad++.exe" }
 ```
 
-`theme` is `auto`, `light`, `sepia` or `dark`. `editor` is the program the Edit button starts.
+| Setting | Meaning |
+|:--------|:--------|
+| `theme` | `auto`, `light`, `sepia`, `dark` or `matrix`. The theme menu in the toolbar sets it for you |
+| `editor` | The program the Edit button starts. On Linux a command name such as `"kate"` is enough |
+| `safeRendering` | Linux only. `true` draws without the GPU, the same as `mdreader --safe-rendering` |
 
-Run `pwsh -File MDReader.ps1 -Dev somefile.md` to get DevTools (F12) when changing the page.
+For changing the page itself, `pwsh -File MDReader.ps1 -Dev somefile.md` on Windows or
+`mdreader --dev somefile.md` on Linux turns on the browser's developer tools (F12).

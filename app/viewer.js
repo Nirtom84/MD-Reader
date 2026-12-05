@@ -1,13 +1,22 @@
 // MD Reader - viewer page logic.
-// The host (MDReader.ps1) sends rendered HTML through WebView2 messages; this file sanitizes it,
-// shows it, and builds the reading aids around it (contents, folder list, search, highlighting).
+// The host (MDReader.ps1 on Windows, linux/mdreader.py on Linux) sends rendered HTML as messages;
+// this file sanitizes it, shows it, and builds the reading aids around it (contents, folder list,
+// search, highlighting).
 (() => {
   'use strict';
 
-  const FILE_ORIGIN = 'https://mdfile.example';
   const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  // Two hosts speak the same message protocol to this page:
+  //   Windows  MDReader.ps1       WebView2    local files at https://mdfile.example/C:/dir/file
+  //   Linux    linux/mdreader.py  WebKitGTK   local files at mdr://file/home/me/dir/file
   const webview = window.chrome && window.chrome.webview;
-  const post = msg => { if (webview) webview.postMessage(msg); };
+  const webkitHost = !webview && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mdr;
+  const IS_WINDOWS = !!webview || (!webkitHost && /Windows/.test(navigator.userAgent));
+  const post = msg => {
+    if (webview) webview.postMessage(msg);
+    else if (webkitHost) webkitHost.postMessage(JSON.stringify(msg));
+  };
 
   const errors = [];
   window.addEventListener('error', e => {
@@ -25,21 +34,34 @@
     search: $('search'), searchClear: $('search-clear'),
     btnSidebar: $('btn-sidebar'), btnBack: $('btn-back'), btnForward: $('btn-forward'), btnOpen: $('btn-open'),
     btnEdit: $('btn-edit'), btnSmaller: $('btn-smaller'), btnLarger: $('btn-larger'), btnWidth: $('btn-width'),
-    btnTheme: $('btn-theme'), btnPrint: $('btn-print'), btnPdf: $('btn-pdf'),
+    btnTheme: $('btn-theme'), themeMenu: $('theme-menu'), btnPrint: $('btn-print'), btnPdf: $('btn-pdf'),
     btnUp: $('btn-up'), btnSort: $('btn-sort'), btnFolder: $('btn-folder'), resizer: $('resizer'),
     recent: $('recent'), recentList: $('recent-list'),
     toast: $('toast'), toastText: $('toast-text'), toastAction: $('toast-action'),
   };
 
+  // Display preferences. WebView2 keeps them in localStorage; the Linux host also saves a copy in its
+  // settings file and hands it back in the init message, because storage on a custom scheme is not a given.
+  const prefStore = {};
+  let prefTimer = 0;
+  let prefsLoaded = false;   // nothing is sent back until the host's saved copy has arrived
   const prefs = {
     get(key, fallback) {
+      if (key in prefStore) return prefStore[key];
       try { const v = localStorage.getItem('mdr.' + key); return v === null ? fallback : JSON.parse(v); } catch { return fallback; }
     },
-    set(key, value) { try { localStorage.setItem('mdr.' + key, JSON.stringify(value)); } catch { /* storage unavailable */ } },
+    set(key, value) {
+      prefStore[key] = value;
+      try { localStorage.setItem('mdr.' + key, JSON.stringify(value)); } catch { /* storage unavailable */ }
+      if (webkitHost && prefsLoaded) {
+        clearTimeout(prefTimer);
+        prefTimer = setTimeout(() => post({ type: 'pagePrefs', prefs: prefStore }), 300);
+      }
+    },
   };
 
   const state = {
-    doc: null, baseUrl: '', docUrl: '',
+    doc: null, baseUrl: '', docUrl: '', localRoot: '',
     listing: null, listDir: null,
     history: [], hIndex: -1, pendingIndex: null,
     headings: [], activeToc: -1, scrollRaf: 0,
@@ -74,7 +96,8 @@
     return svg;
   }
 
-  const samePath = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+  // File names are case-insensitive on Windows only.
+  const samePath = (a, b) => !!a && !!b && (IS_WINDOWS ? a.toLowerCase() === b.toLowerCase() : a === b);
 
   function formatDate(iso, long) {
     const d = new Date(iso);
@@ -116,29 +139,47 @@
 
   // ------------------------------------------------------------ URLs
 
-  function toFileUrl(winPath) {
-    let p = winPath.replace(/\\/g, '/');
-    if (p.startsWith('//')) p = 'unc/' + p.slice(2);
-    return FILE_ORIGIN + '/' + p.split('/').filter(Boolean).map(s => (/^[A-Za-z]:$/.test(s) ? s : encodeURIComponent(s))).join('/');
+  // state.localRoot is the scheme and host the current host serves local files from. It is taken
+  // from the document's own base URL, so nothing here is tied to one platform.
+  const isLocal = u => !!state.localRoot && u.protocol + '//' + u.host === state.localRoot;
+
+  // An absolute path written into a document (C:\dir\x.png, \\server\share\x.png, /home/me/x.png).
+  function localUrl(path) {
+    let p = path.replace(/\\/g, '/');
+    if (IS_WINDOWS && p.startsWith('//')) p = '/unc/' + p.slice(2);
+    if (!p.startsWith('/')) p = '/' + p;
+    return state.localRoot + p.split('/').map(s => (/^[A-Za-z]:$/.test(s) ? s : encodeURIComponent(s))).join('/');
   }
 
-  // Resolves a link or image reference from the document. Local files come back on FILE_ORIGIN.
+  // Resolves a link or image reference from the document. Local files come back under state.localRoot.
   function resolveUrl(raw, base) {
     const v = (raw || '').trim();
     if (!v) return null;
     try {
-      if (/^[A-Za-z]:[\\/]/.test(v) || v.startsWith('\\\\')) return new URL(toFileUrl(v));
+      if (/^[A-Za-z]:[\\/]/.test(v) || v.startsWith('\\\\')) return new URL(localUrl(v));
       if (/^file:/i.test(v)) {
         const f = new URL(v);
         let p = decodeURIComponent(f.pathname).replace(/^\/(?=[A-Za-z]:)/, '');
         if (f.host) p = '//' + f.host + p;
-        return new URL(toFileUrl(p));
+        return new URL(localUrl(p));
       }
       return new URL(v, base);
     } catch { return null; }
   }
 
-  const urlPath = u => { try { return decodeURIComponent(u.pathname).toLowerCase(); } catch { return u.pathname.toLowerCase(); } };
+  const urlPath = u => {
+    let p = u.pathname;
+    try { p = decodeURIComponent(p); } catch { /* keep as written */ }
+    return IS_WINDOWS ? p.toLowerCase() : p;
+  };
+
+  // The path a local URL stands for, the way the operating system writes it (for tooltips).
+  function displayPath(u) {
+    let p = u.pathname;
+    try { p = decodeURIComponent(p); } catch { /* keep as written */ }
+    if (!IS_WINDOWS) return p;
+    return p.replace(/^\/(unc\/)?/, (m, unc) => (unc ? '\\\\' : '')).replace(/\//g, '\\');
+  }
 
   // ------------------------------------------------------------ sanitizer
   // Markdown may contain raw HTML. Everything is rebuilt element by element from an allowlist,
@@ -191,10 +232,10 @@
         if (raw.startsWith('#')) out.setAttribute('href', raw);
         else if (raw) {
           const u = resolveUrl(raw, base);
-          if (u && (u.origin === FILE_ORIGIN || ['http:', 'https:', 'mailto:'].includes(u.protocol))) {
+          if (u && (isLocal(u) || ['http:', 'https:', 'mailto:'].includes(u.protocol))) {
             out.setAttribute('href', raw);
-            if (u.origin !== FILE_ORIGIN) out.classList.add('external');
-            if (!out.title) out.title = u.origin === FILE_ORIGIN ? decodeURIComponent(u.pathname).replace(/^\/(unc\/)?/, (m, unc) => (unc ? '\\\\' : '')).replace(/\//g, '\\') : u.href;
+            if (!isLocal(u)) out.classList.add('external');
+            if (!out.title) out.title = isLocal(u) ? displayPath(u) : u.href;
           }
         }
       } else if (tag === 'img') {
@@ -207,7 +248,7 @@
         if (DATA_IMAGE.test(raw)) out.src = raw;
         else {
           const u = resolveUrl(raw, base);
-          if (u && (u.origin === FILE_ORIGIN || u.protocol === 'https:')) out.src = u.href;
+          if (u && (isLocal(u) || u.protocol === 'https:')) out.src = u.href;
         }
       } else if (tag === 'td' || tag === 'th') {
         const m = /text-align:\s*(left|right|center)/i.exec(node.getAttribute('style') || '');
@@ -437,6 +478,8 @@
 
     state.baseUrl = m.baseUrl;
     state.docUrl = m.url;
+    const root = new URL(m.baseUrl);
+    state.localRoot = root.protocol + '//' + root.host;
 
     const frag = document.createDocumentFragment();
     const parsed = new DOMParser().parseFromString('<!doctype html><body>' + m.html, 'text/html');
@@ -781,17 +824,52 @@
     document.documentElement.style.setProperty('--sidebar-w', w + 'px');
     return w;
   }
-  function cycleTheme() {
-    const t = window.__mdrTheme;
-    const next = t.order[(t.order.indexOf(t.pref) + 1) % t.order.length];
-    t.apply(next);
-    post({ type: 'pref', theme: next });
-    toast('Theme: ' + (next === 'auto' ? 'match Windows' : next));
+  // Theme menu. To add a theme: one entry here, a swatch and a html[data-theme] block in viewer.css,
+  // the name in theme.js, and the three theme lists in MDReader.ps1.
+  const THEMES = [
+    { id: 'auto', label: IS_WINDOWS ? 'Match Windows' : 'Match system' },
+    { id: 'light', label: 'Light' },
+    { id: 'sepia', label: 'Sepia' },
+    { id: 'dark', label: 'Dark' },
+    { id: 'matrix', label: 'Matrix' },
+  ];
+  function buildThemeMenu() {
+    for (const t of THEMES) {
+      const item = h('button', 'menu-item');
+      item.type = 'button';
+      item.setAttribute('role', 'menuitemradio');
+      item.dataset.choice = t.id;
+      item.append(h('span', 'swatch swatch-' + t.id), h('span', 'menu-label', t.label), icon(ICONS.check));
+      ui.themeMenu.appendChild(item);
+    }
+  }
+  function syncThemeMenu() {
+    for (const item of ui.themeMenu.children) item.setAttribute('aria-checked', String(item.dataset.choice === window.__mdrTheme.pref));
+  }
+  const themeMenuOpen = () => !ui.themeMenu.hidden;
+  function openThemeMenu(open, returnFocus) {
+    ui.themeMenu.hidden = !open;
+    ui.btnTheme.setAttribute('aria-expanded', String(open));
+    ui.btnTheme.classList.toggle('on', open);
+    if (open) {
+      syncThemeMenu();
+      (ui.themeMenu.querySelector('[aria-checked="true"]') || ui.themeMenu.firstElementChild).focus();
+    } else if (returnFocus) ui.btnTheme.focus();
+  }
+  function setTheme(id) {
+    window.__mdrTheme.apply(id);
+    post({ type: 'pref', theme: id });
+    syncThemeMenu();
   }
 
   // ------------------------------------------------------------ host messages
 
   function showInit(m) {
+    if (m.pagePrefs && typeof m.pagePrefs === 'object') {
+      Object.assign(prefStore, m.pagePrefs);
+      applyPrefs();
+    }
+    prefsLoaded = true;
     state.editor = m.editor || 'editor';
     ui.btnEdit.title = `Edit in ${state.editor} (Ctrl+E)`;
     const frag = document.createDocumentFragment();
@@ -837,7 +915,7 @@
     }
     const u = resolveUrl(raw, state.baseUrl);
     if (!u) return;
-    if (u.origin === FILE_ORIGIN) {
+    if (isLocal(u)) {
       let anchor = '';
       try { anchor = decodeURIComponent(u.hash.slice(1)); } catch { anchor = u.hash.slice(1); }
       u.hash = '';
@@ -889,7 +967,28 @@
   ui.btnSmaller.addEventListener('click', () => applyFont(prefs.get('font', 16.5) - 1));
   ui.btnLarger.addEventListener('click', () => applyFont(prefs.get('font', 16.5) + 1));
   ui.btnWidth.addEventListener('click', () => applyWide(!ui.app.classList.contains('wide')));
-  ui.btnTheme.addEventListener('click', cycleTheme);
+  ui.btnTheme.addEventListener('click', () => openThemeMenu(!themeMenuOpen()));
+  ui.themeMenu.addEventListener('click', e => {
+    const item = e.target.closest('.menu-item');
+    if (!item) return;
+    setTheme(item.dataset.choice);
+    openThemeMenu(false, true);
+  });
+  ui.themeMenu.addEventListener('keydown', e => {
+    const items = [...ui.themeMenu.children];
+    const at = items.indexOf(document.activeElement);
+    let next = -1;
+    if (e.key === 'ArrowDown') next = (at + 1) % items.length;
+    else if (e.key === 'ArrowUp') next = (at - 1 + items.length) % items.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = items.length - 1;
+    else if (e.key === 'Tab') { openThemeMenu(false); return; }
+    if (next >= 0) { e.preventDefault(); items[next].focus(); }
+  });
+  document.addEventListener('pointerdown', e => {
+    if (themeMenuOpen() && !e.target.closest('.menu-wrap')) openThemeMenu(false);
+  });
+  window.addEventListener('blur', () => { if (themeMenuOpen()) openThemeMenu(false); });
   ui.btnPrint.addEventListener('click', () => window.print());
   ui.btnPdf.addEventListener('click', () => post({ type: 'pdf' }));
   ui.btnUp.addEventListener('click', () => { if (state.listing && state.listing.parent) post({ type: 'list', dir: state.listing.parent }); });
@@ -926,7 +1025,8 @@
     } else if (e.altKey && key === 'arrowleft') { e.preventDefault(); go(-1); }
     else if (e.altKey && key === 'arrowright') { e.preventDefault(); go(1); }
     else if (key === 'escape') {
-      if (document.activeElement === ui.search && ui.search.value) clearSearch();
+      if (themeMenuOpen()) openThemeMenu(false, true);
+      else if (document.activeElement === ui.search && ui.search.value) clearSearch();
       else clearHits();
     }
   });
@@ -934,34 +1034,56 @@
     if (e.button === 3) { e.preventDefault(); go(-1); }
     else if (e.button === 4) { e.preventDefault(); go(1); }
   });
-  // A file dropped on the window: hand the File objects to the host, which can see their real paths.
-  document.addEventListener('dragover', e => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
-  document.addEventListener('drop', e => {
-    const files = e.dataTransfer && e.dataTransfer.files;
-    if (!files || !files.length) return;
-    e.preventDefault();
-    if (webview && webview.postMessageWithAdditionalObjects) webview.postMessageWithAdditionalObjects({ type: 'drop' }, files);
-  });
+  // A file dropped on the window. WebView2 can hand the File objects to its host, which sees their
+  // real paths. Elsewhere the drop is left alone: it becomes a file:// navigation the host intercepts.
+  if (webview && webview.postMessageWithAdditionalObjects) {
+    document.addEventListener('dragover', e => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+    document.addEventListener('drop', e => {
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (!files || !files.length) return;
+      e.preventDefault();
+      webview.postMessageWithAdditionalObjects({ type: 'drop' }, files);
+    });
+  }
 
   // ------------------------------------------------------------ start
 
-  applyFont(prefs.get('font', 16.5));
-  applyWide(prefs.get('wide', false));
-  applySidebarWidth(prefs.get('sidebarWidth', 290));
-  setSidebar(prefs.get('sidebar', true));
-  selectTab(prefs.get('tab', 'toc'));
+  function applyPrefs() {
+    applyFont(prefs.get('font', 16.5));
+    applyWide(prefs.get('wide', false));
+    applySidebarWidth(prefs.get('sidebarWidth', 290));
+    setSidebar(prefs.get('sidebar', true));
+    selectTab(prefs.get('tab', 'toc'));
+  }
+  applyPrefs();
+  buildThemeMenu();
   ui.app.classList.add('no-doc');
   ui.toc.appendChild(h('div', 'empty', 'Headings of the open document appear here.'));
   ui.fileList.appendChild(h('div', 'empty', 'Open a file or choose a folder to list its markdown files here.'));
   ui.btnUp.disabled = true;
 
-  // Used by the -TestOut hook in MDReader.ps1 to check a render without a person looking at it.
+  // True when the content security policy stops an injected inline script from running.
+  function cspBlocksInlineScript() {
+    window.__mdrProbe = 0;
+    const s = document.createElement('script');
+    s.textContent = 'window.__mdrProbe = 1;';
+    document.head.appendChild(s);
+    s.remove();
+    return window.__mdrProbe !== 1;
+  }
+
+  // Used by the self-test hooks in both hosts to check a render without a person looking at it.
   window.__mdrDebug = () => ({
     errors,
+    host: webview ? 'webview2' : webkitHost ? 'webkitgtk' : 'none',
+    cspActive: cspBlocksInlineScript(),
+    localRoot: state.localRoot,
     view: ui.welcome.hidden ? 'doc' : 'welcome',
     name: ui.docName.textContent,
     meta: ui.docMeta.textContent,
     theme: document.documentElement.dataset.theme,
+    themePref: window.__mdrTheme.pref,
+    themeMenu: themeMenuOpen() ? [...ui.themeMenu.children].map(i => i.textContent + (i.getAttribute('aria-checked') === 'true' ? ' *' : '')) : null,
     headings: ui.content.querySelectorAll('h1,h2,h3,h4,h5,h6').length,
     toc: ui.toc.querySelectorAll('.toc-item').length,
     activeToc: state.activeToc,
@@ -989,13 +1111,13 @@
     recent: ui.recentList.children.length,
   });
 
-  if (webview) {
-    webview.addEventListener('message', e => {
-      try { onHostMessage(e.data); } catch (err) {
-        errors.push('message ' + (e.data && e.data.type) + ': ' + err.message);
-        post({ type: 'log', text: 'message ' + (e.data && e.data.type) + ': ' + (err.stack || err.message) });
-      }
-    });
-    post({ type: 'ready' });
-  }
+  const receive = m => {
+    try { onHostMessage(m); } catch (err) {
+      errors.push('message ' + (m && m.type) + ': ' + err.message);
+      post({ type: 'log', text: 'message ' + (m && m.type) + ': ' + (err.stack || err.message) });
+    }
+  };
+  if (webview) webview.addEventListener('message', e => receive(e.data));
+  else if (webkitHost) window.__mdrReceive = receive;   // the Linux host calls this directly
+  if (webview || webkitHost) post({ type: 'ready' });
 })();

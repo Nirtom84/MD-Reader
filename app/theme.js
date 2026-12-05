@@ -1,8 +1,8 @@
 // Runs before first paint so the window never flashes the wrong theme.
-// The saved choice arrives on the URL (?theme=auto|light|sepia|dark) from MDReader.ps1.
+// The saved choice arrives on the URL (?theme=auto|light|sepia|dark|matrix) from the host program.
 (function () {
   'use strict';
-  var allowed = ['auto', 'light', 'sepia', 'dark'];
+  var allowed = ['auto', 'light', 'sepia', 'dark', 'matrix'];
   var pref = new URLSearchParams(location.search).get('theme');
   if (allowed.indexOf(pref) < 0) pref = 'auto';
   var systemDark = window.matchMedia('(prefers-color-scheme: dark)');

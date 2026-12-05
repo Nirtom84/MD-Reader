@@ -24,7 +24,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$script:Version      = '1.0.0'
+$script:Version      = '1.1.0'
 $script:AppDir       = Join-Path $PSScriptRoot 'app'
 $script:LibDir       = Join-Path $PSScriptRoot 'lib'
 $script:DataDir      = Join-Path $env:LOCALAPPDATA 'MDReader'
@@ -104,7 +104,7 @@ function Add-Recent {
 
 function Get-EffectiveTheme {
     $t = [string]$script:Settings.theme
-    if ($t -in 'light', 'sepia', 'dark') { return $t }
+    if ($t -in 'light', 'sepia', 'dark', 'matrix') { return $t }
     try {
         $v = Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme
         if ($v -eq 0) { return 'dark' }
@@ -114,10 +114,10 @@ function Get-EffectiveTheme {
 
 function Set-WindowTheme {
     $theme = Get-EffectiveTheme
-    $hex = switch ($theme) { 'dark' { '#16181d' } 'sepia' { '#f8f1e3' } default { '#ffffff' } }
+    $hex = switch ($theme) { 'dark' { '#16181d' } 'matrix' { '#010402' } 'sepia' { '#f8f1e3' } default { '#ffffff' } }
     try { $script:WebView.DefaultBackgroundColor = [System.Drawing.ColorTranslator]::FromHtml($hex) } catch { }
     if ($script:HasNative) {
-        try { [MDReader.Native]::SetDarkTitleBar($script:Form.Handle, ($theme -eq 'dark')) } catch { }
+        try { [MDReader.Native]::SetDarkTitleBar($script:Form.Handle, ($theme -in 'dark', 'matrix')) } catch { }
     }
 }
 
@@ -467,7 +467,7 @@ function Invoke-HostMessage {
         'edit'       { if ($script:Current) { Start-Process -FilePath (Get-Editor) -ArgumentList "`"$($script:Current.Path)`"" } }
         'reveal'     { $p = if ($Msg.path) { [string]$Msg.path } elseif ($script:Current) { $script:Current.Path }; if ($p) { Show-InExplorer $p } }
         'pref' {
-            if ([string]$Msg.theme -in 'auto', 'light', 'sepia', 'dark') {
+            if ([string]$Msg.theme -in 'auto', 'light', 'sepia', 'dark', 'matrix') {
                 $script:Settings.theme = [string]$Msg.theme
                 Set-WindowTheme
                 if (-not $TestOut) { Save-Settings }
