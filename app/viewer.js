@@ -143,10 +143,38 @@
   // from the document's own base URL, so nothing here is tied to one platform.
   const isLocal = u => !!state.localRoot && u.protocol + '//' + u.host === state.localRoot;
 
+  // Extracts normalized "host/share" from a Windows /unc/host/share/... URL, or null.
+  // Returns false for malformed or device (/unc/./..., /unc/?/...) UNC URLs.
+  function uncRootFromUrl(u) {
+    let segs;
+    try {
+      segs = u.pathname.split('/').filter(Boolean).map(s => decodeURIComponent(s));
+    } catch { return false; }
+    if (!segs.length || segs[0].toLowerCase() !== 'unc') return null;
+    if (segs.length < 3 || /^[.?]/.test(segs[1])) return false;
+    return (segs[1] + '/' + segs[2]).toLowerCase();
+  }
+
+  // On Windows, a UNC URL is only allowed when the open document lives on the same \\host\share.
+  function isAllowedLocalUrl(u, base) {
+    if (!IS_WINDOWS) return true;
+    const targetRoot = uncRootFromUrl(u);
+    if (targetRoot === null) return true;
+    if (targetRoot === false || !base) return false;
+    try {
+      const docRoot = uncRootFromUrl(new URL(base));
+      return typeof docRoot === 'string' && targetRoot === docRoot;
+    } catch { return false; }
+  }
+
   // An absolute path written into a document (C:\dir\x.png, \\server\share\x.png, /home/me/x.png).
   function localUrl(path) {
     let p = path.replace(/\\/g, '/');
-    if (IS_WINDOWS && p.startsWith('//')) p = '/unc/' + p.slice(2);
+    if (IS_WINDOWS && p.startsWith('//')) {
+      const rest = p.replace(/^\/+/, '');
+      if (!rest || /^[.?](?:\/|$)/.test(rest)) return null;
+      p = '/unc/' + rest;
+    }
     if (!p.startsWith('/')) p = '/' + p;
     return state.localRoot + p.split('/').map(s => (/^[A-Za-z]:$/.test(s) ? s : encodeURIComponent(s))).join('/');
   }
@@ -156,14 +184,24 @@
     const v = (raw || '').trim();
     if (!v) return null;
     try {
-      if (/^[A-Za-z]:[\\/]/.test(v) || v.startsWith('\\\\')) return new URL(localUrl(v));
-      if (/^file:/i.test(v)) {
+      let u = null;
+      if (/^[A-Za-z]:[\\/]/.test(v) || (IS_WINDOWS && /^[/\\]{2}/.test(v))) {
+        const mapped = localUrl(v);
+        if (!mapped) return null;
+        u = new URL(mapped);
+      } else if (/^file:/i.test(v)) {
+        if (IS_WINDOWS && /^file:[/\\]{2,}[.?](?:[/\\]|$)/i.test(v)) return null;
         const f = new URL(v);
         let p = decodeURIComponent(f.pathname).replace(/^\/(?=[A-Za-z]:)/, '');
         if (f.host) p = '//' + f.host + p;
-        return new URL(localUrl(p));
+        const mapped = localUrl(p);
+        if (!mapped) return null;
+        u = new URL(mapped);
+      } else {
+        u = new URL(v, base);
       }
-      return new URL(v, base);
+      if (isLocal(u) && !isAllowedLocalUrl(u, base)) return null;
+      return u;
     } catch { return null; }
   }
 
@@ -196,6 +234,15 @@
     ol: ['start', 'type', 'reversed'], li: ['value'], details: ['open'], col: ['span'], colgroup: ['span'],
   };
   const DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,/i;
+  const SAFE_EXTERNAL_URL = /^(?:https?:\/\/|mailto:)[^\s"'<>`\x00-\x1f\x7f]+$/i;
+  const ALLOWED_CLASSES = new Set([
+    'contains-task-list', 'task-list-item',
+    'markdown-alert', 'markdown-alert-title',
+    'markdown-alert-note', 'markdown-alert-tip', 'markdown-alert-important', 'markdown-alert-warning', 'markdown-alert-caution',
+    'footnotes', 'footnotes-sep', 'footnotes-list', 'footnote-item', 'footnote-ref', 'footnote-backref', 'footnote-back-ref',
+    'header-anchor',
+  ]);
+  const isAllowedClass = c => ALLOWED_CLASSES.has(c) || /^language-[a-z0-9_.+-]+$/i.test(c);
 
   function sanitizeInto(src, dst, base) {
     for (const node of src.childNodes) {
@@ -223,7 +270,7 @@
         if (!GLOBAL_ATTRS.has(name) && !allowed.includes(name)) continue;
         let value = attr.value;
         if (name === 'id' && /^mdr-/i.test(value)) continue;
-        if (name === 'class') value = value.split(/\s+/).filter(c => c && !/^mdr-/i.test(c)).join(' ');
+        if (name === 'class') value = value.split(/\s+/).filter(isAllowedClass).join(' ');
         if (value !== '' || name === 'open' || name === 'reversed') out.setAttribute(name, value);
       }
 
@@ -232,7 +279,7 @@
         if (raw.startsWith('#')) out.setAttribute('href', raw);
         else if (raw) {
           const u = resolveUrl(raw, base);
-          if (u && (isLocal(u) || ['http:', 'https:', 'mailto:'].includes(u.protocol))) {
+          if (u && (isLocal(u) || SAFE_EXTERNAL_URL.test(u.href))) {
             out.setAttribute('href', raw);
             if (!isLocal(u)) out.classList.add('external');
             if (!out.title) out.title = isLocal(u) ? displayPath(u) : u.href;
@@ -921,7 +968,7 @@
       u.hash = '';
       if (urlPath(u) === urlPath(new URL(state.docUrl))) { if (anchor) scrollToAnchor(anchor); return; }
       post({ type: 'open', url: u.href, anchor, nav: 'push' });
-    } else if (['http:', 'https:', 'mailto:'].includes(u.protocol)) {
+    } else if (SAFE_EXTERNAL_URL.test(u.href)) {
       post({ type: 'external', url: u.href });
     }
   });

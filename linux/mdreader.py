@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -68,6 +69,7 @@ CSP = ("default-src 'none'; script-src mdr:; style-src mdr:; img-src mdr: https:
 THEMES = ('auto', 'light', 'sepia', 'dark', 'matrix')
 PAGE_PREFS = ('font', 'wide', 'sidebar', 'sidebarWidth', 'tab', 'sort', 'frontOpen')
 MAX_FILE_BYTES = 8 * 1024 * 1024
+EXTERNAL_URL_RX = re.compile(r'\A(?:https?://|mailto:)[^\s"\'<>`\x00-\x1f\x7f]+\Z', re.I)
 
 _echo_log = False
 
@@ -113,9 +115,43 @@ def save_settings(settings):
         log('settings not saved: {}'.format(ex))
 
 
+def read_regular_bytes(path, max_bytes=MAX_FILE_BYTES):
+    """Reads a regular file up to max_bytes without blocking on FIFOs or special devices."""
+    # Check the type before opening: opening some devices has side effects. fstat below re-checks the
+    # descriptor in case the path was swapped in between.
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+    except OSError:
+        return None
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            os.close(fd)
+            return None
+        f = os.fdopen(fd, 'rb')
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        with f:
+            data = f.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(data) > max_bytes:
+        return None
+    return data
+
+
 def read_text_file(path):
-    with open(path, 'rb') as f:
-        data = f.read()
+    data = read_regular_bytes(path, MAX_FILE_BYTES)
+    if data is None:
+        raise OSError('not a readable regular file within size limit: ' + str(path))
     if data.startswith(b'\xef\xbb\xbf'):
         return data[3:].decode('utf-8', 'replace')
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
@@ -128,7 +164,26 @@ def read_text_file(path):
 
 def looks_like_text(path):
     try:
-        with open(path, 'rb') as f:
+        if not stat.S_ISREG(os.stat(path).st_mode):   # don't open devices or FIFOs at all
+            return False
+    except OSError:
+        return False
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return False
+        f = os.fdopen(fd, 'rb')
+    except OSError:
+        os.close(fd)
+        return False
+    try:
+        with f:
             head = f.read(4096)
     except OSError:
         return False
@@ -186,9 +241,10 @@ def read_resource(uri):
     path = path_from_url(uri)
     if path:
         mime = IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
-        if mime and os.path.isfile(path):
-            with open(path, 'rb') as f:
-                return f.read(), mime
+        if mime:
+            data = read_regular_bytes(path, MAX_FILE_BYTES)
+            if data is not None:
+                return data, mime
     return None
 
 
@@ -825,7 +881,7 @@ class App:
                 self.send(search_folder(str(msg['dir']), str(msg['query']), int(msg.get('id') or 0)))
         elif kind == 'external':
             url = str(msg.get('url') or '')
-            if re.match(r'(https?://|mailto:)', url):
+            if EXTERNAL_URL_RX.match(url):
                 Gio.AppInfo.launch_default_for_uri(url, None)
         elif kind == 'pick':
             self.later(self.pick_file)      # dialogs run their own loop, so not from inside this handler
@@ -906,6 +962,9 @@ class App:
     def open_document(self, path, anchor='', find='', hit_index=0, nav='push', refresh=False):
         st = os.stat(path)
         name = os.path.basename(path)
+        if not stat.S_ISREG(st.st_mode):
+            self.notice('error', '{} is not a regular file.'.format(name))
+            return
         if st.st_size > MAX_FILE_BYTES:
             self.notice('error', '{} is {:,.0f} MB - too large to render.'.format(name, st.st_size / 1048576))
             return

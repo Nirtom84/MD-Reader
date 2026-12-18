@@ -39,8 +39,9 @@ $script:ListStamp    = 0
 $script:PendingStamp = $null
 $script:TestStarted  = $false
 $script:StartPath    = $null
-
+$script:MaxFileBytes = 8MB
 $cmp = [System.StringComparer]::OrdinalIgnoreCase
+$script:OpenedPaths  = [System.Collections.Generic.HashSet[string]]::new($cmp)
 $script:MarkdownExts = [System.Collections.Generic.HashSet[string]]::new([string[]]('.md', '.markdown', '.mdown', '.mkd', '.mdwn', '.mdx'), $cmp)
 # Other text files open as a highlighted code view instead of being parsed as markdown.
 $script:CodeExts = @{
@@ -130,15 +131,73 @@ function Get-Editor {
     Join-Path $env:WINDIR 'System32\notepad.exe'
 }
 
-function Read-TextFile {
-    param([string]$FilePath)
+function Test-DevicePath {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    # Matches \\.\..., \\?\..., //./..., //?/... and mixed-slash variants (including \\?\UNC\...).
+    $Path -match '\A[/\\]{2}[.?](?:[/\\]|\z)'
+}
+
+function Test-ReservedDeviceName {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    $name = [IO.Path]::GetFileName($Path)
+    if (-not $name) { return $false }
+    $name -match '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3]) *(?:\.|\z)'
+}
+
+function Get-UncRoot {
+    param([string]$Path)
+    if (-not $Path) { return $null }
+    if ($Path -match '\A[/\\]{2}[.?][/\\]UNC[/\\]([^/\\]+)[/\\]([^/\\]+)(?:[/\\]|\z)') {
+        return ('{0}\{1}' -f $Matches[1], $Matches[2]).ToLowerInvariant()
+    }
+    if ($Path -match '\A[/\\]{2}([^/\\.?][^/\\]*)[/\\]([^/\\]+)(?:[/\\]|\z)') {
+        return ('{0}\{1}' -f $Matches[1], $Matches[2]).ToLowerInvariant()
+    }
+    $null
+}
+
+function Test-DocumentPathAllowed {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    if (Test-DevicePath $Path) { return $false }
+    if ($Path -match '\A[/\\]{2}') {
+        $targetRoot = Get-UncRoot $Path
+        if (-not $targetRoot -or -not $script:Current) { return $false }
+        $docRoot = Get-UncRoot $script:Current.Path
+        return ($null -ne $docRoot) -and ($targetRoot -eq $docRoot)
+    }
+    $true
+}
+
+function Read-RegularFileBytes {
+    param([string]$FilePath, [long]$MaxBytes = $script:MaxFileBytes)
+    if (-not $FilePath -or (Test-DevicePath $FilePath) -or (Test-ReservedDeviceName $FilePath)) { return $null }
+    if (-not [IO.File]::Exists($FilePath)) { return $null }
+    $fi = [IO.FileInfo]::new($FilePath)
+    if (($fi.Attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::Device)) -ne 0) { return $null }
+    if ($fi.Length -gt $MaxBytes) { return $null }
     # Shared read so a file that is being written (or is open in an editor) still loads.
     $fs = [IO.FileStream]::new($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
     try {
-        $ms = [IO.MemoryStream]::new()
-        $fs.CopyTo($ms)
-        $bytes = $ms.ToArray()
+        if (-not $fs.CanSeek -or $fs.Length -gt $MaxBytes) { return $null }
+        $ms = [IO.MemoryStream]::new([Math]::Max(0, [int]$fs.Length))
+        $buf = [byte[]]::new(65536)
+        $total = [long]0
+        while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+            $total += $n
+            if ($total -gt $MaxBytes) { return $null }
+            $ms.Write($buf, 0, $n)
+        }
+        return ,$ms.ToArray()
     } finally { $fs.Dispose() }
+}
+
+function Read-TextFile {
+    param([string]$FilePath)
+    $bytes = Read-RegularFileBytes $FilePath $script:MaxFileBytes
+    if ($null -eq $bytes) { throw [IO.IOException]::new("Cannot read regular file within size limit: $FilePath") }
     $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8, $true)
     $text = $reader.ReadToEnd()
     if ($text.IndexOf([char]0xFFFD) -ge 0) {
@@ -153,8 +212,9 @@ function ConvertTo-FileUrl {
     param([string]$LocalPath, [switch]$AsDirectory)
     $p = $LocalPath
     $prefix = ''
-    if ($p.StartsWith('\\')) { $prefix = 'unc/'; $p = $p.TrimStart('\') }
-    $segs = foreach ($s in $p.Split('\', [StringSplitOptions]::RemoveEmptyEntries)) {
+    if ($p -match '\A[/\\]{2}[.?][/\\]UNC[/\\](.+)\z') { $prefix = 'unc/'; $p = $Matches[1] }
+    elseif ($p.StartsWith('\\') -or $p.StartsWith('//')) { $prefix = 'unc/'; $p = $p.TrimStart([char[]]'\/') }
+    $segs = foreach ($s in $p.Split([char[]]'\/', [StringSplitOptions]::RemoveEmptyEntries)) {
         if ($s -match '^[A-Za-z]:$') { $s } else { [Uri]::EscapeDataString($s) }
     }
     $url = "https://$($script:FileHost)/$prefix" + (@($segs) -join '/')
@@ -168,17 +228,22 @@ function ConvertFrom-FileUrl {
     if ($u.Host -ne $script:FileHost) { return $null }
     $segs = @($u.AbsolutePath.Split('/', [StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { [Uri]::UnescapeDataString($_) })
     if ($segs.Count -eq 0) { return $null }
-    foreach ($s in $segs) {
-        if ($s -eq '..' -or $s.IndexOfAny([char[]]'\/') -ge 0) { return $null }
+    for ($i = 0; $i -lt $segs.Count; $i++) {
+        $s = $segs[$i]
+        if ($s -eq '.' -or $s -eq '..' -or $s.IndexOfAny([char[]]'\/') -ge 0 -or $s.IndexOf([char]0) -ge 0) { return $null }
+        if ($i -gt 0 -and $s.IndexOf(':') -ge 0) { return $null }
     }
     if ($segs[0] -eq 'unc') {
         if ($segs.Count -lt 3) { return $null }
         $p = '\\' + ($segs[1..($segs.Count - 1)] -join '\')
-    } elseif ($segs[0] -match '^[A-Za-z]:$') {
+    } elseif ($segs[0] -match '\A[A-Za-z]:\z') {
         $p = $segs -join '\'
         if ($segs.Count -eq 1) { $p += '\' }
     } else { return $null }
-    try { [IO.Path]::GetFullPath($p) } catch { $null }
+    if (-not (Test-DocumentPathAllowed $p)) { return $null }
+    try { $full = [IO.Path]::GetFullPath($p) } catch { return $null }
+    if (-not (Test-DocumentPathAllowed $full)) { return $null }
+    $full
 }
 
 function Send-Message {
@@ -233,12 +298,21 @@ function Convert-Document {
 
 function Open-Document {
     param([string]$FilePath, [string]$Anchor, [string]$Find, [int]$HitIndex = 0, [string]$Nav = 'push', [switch]$Refresh)
+    if ((Test-DevicePath $FilePath) -or (Test-ReservedDeviceName $FilePath)) {
+        Send-Notice 'error' 'Cannot open a device path.'
+        return
+    }
     $fi = [IO.FileInfo]::new($FilePath)
-    if ($fi.Length -gt 8MB) {
+    if (($fi.Attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::Device)) -ne 0) {
+        Send-Notice 'error' "$($fi.Name) is not a regular file."
+        return
+    }
+    if ($fi.Length -gt $script:MaxFileBytes) {
         Send-Notice 'error' ('{0} is {1:N0} MB - too large to render.' -f $fi.Name, ($fi.Length / 1MB))
         return
     }
     $doc = Convert-Document $fi.FullName
+    $null = $script:OpenedPaths.Add($fi.FullName)
     $script:Current = @{ Path = $fi.FullName; Stamp = "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)"; Missing = $false }
     $script:PendingStamp = $null
     $script:Form.Text = "$($fi.Name) - MD Reader"
@@ -264,9 +338,20 @@ function Open-Document {
 }
 
 function Open-Target {
-    param([string]$Target, [string]$Anchor, [string]$Find, [int]$HitIndex = 0, [string]$Nav = 'push')
+    param([string]$Target, [string]$Anchor, [string]$Find, [int]$HitIndex = 0, [string]$Nav = 'push', [switch]$AllowUnc)
     if (-not $Target) { return }
+    if (Test-DevicePath $Target) { Send-Notice 'error' 'That link does not point to a local file.'; return }
+    if (-not $AllowUnc -and -not (Test-DocumentPathAllowed $Target)) {
+        Send-Notice 'error' 'Blocked link to a network path.'
+        return
+    }
     try { $full = [IO.Path]::GetFullPath($Target) } catch { Send-Notice 'error' "Not a valid path: $Target"; return }
+    if (Test-DevicePath $full) { Send-Notice 'error' 'That link does not point to a local file.'; return }
+    if (-not $AllowUnc -and -not (Test-DocumentPathAllowed $full)) {
+        Send-Notice 'error' 'Blocked link to a network path.'
+        return
+    }
+    if (Test-ReservedDeviceName $full) { Send-Notice 'error' 'That link does not point to a local file.'; return }
     if ([IO.Directory]::Exists($full)) { Send-Files $full -Reveal; return }
     if (-not [IO.File]::Exists($full)) {
         # Wiki-style links often leave the extension off.
@@ -285,6 +370,7 @@ function Open-Target {
 
 function Show-InExplorer {
     param([string]$Target)
+    if ((Test-DevicePath $Target) -or (Test-ReservedDeviceName $Target)) { return }
     if ([IO.File]::Exists($Target)) { Start-Process -FilePath explorer.exe -ArgumentList "/select,`"$Target`"" }
     elseif ([IO.Directory]::Exists($Target)) { Start-Process -FilePath explorer.exe -ArgumentList "`"$Target`"" }
 }
@@ -384,7 +470,7 @@ function Show-OpenDialog {
     $dlg.Filter = 'Markdown (*.md;*.markdown;*.mdown;*.mkd;*.mdx)|*.md;*.markdown;*.mdown;*.mkd;*.mdx|Text files (*.txt;*.log)|*.txt;*.log|All files (*.*)|*.*'
     if ($script:Current) { $dlg.InitialDirectory = [IO.Path]::GetDirectoryName($script:Current.Path) }
     elseif ($script:ListDir) { $dlg.InitialDirectory = $script:ListDir }
-    if ($dlg.ShowDialog($script:Form) -eq [System.Windows.Forms.DialogResult]::OK) { Open-Target $dlg.FileName }
+    if ($dlg.ShowDialog($script:Form) -eq [System.Windows.Forms.DialogResult]::OK) { Open-Target $dlg.FileName -AllowUnc }
     $dlg.Dispose()
 }
 
@@ -443,24 +529,36 @@ function Invoke-HostMessage {
         'drop' {
             # Files dropped on the window arrive as CoreWebView2File objects carrying their real path.
             foreach ($file in @($Attached)) {
-                if ($file -and $file.Path) { Open-Target ([string]$file.Path); break }
+                if ($file -and $file.Path) { Open-Target ([string]$file.Path) -AllowUnc; break }
             }
         }
         'ready' {
             Send-Init
-            if ($script:Current) { Open-Target $script:Current.Path -Nav 'reload' }   # page was reloaded (F5)
-            elseif ($script:StartPath) { Open-Target $script:StartPath }
+            if ($script:Current) { Open-Target $script:Current.Path -Nav 'reload' -AllowUnc }   # page was reloaded (F5)
+            elseif ($script:StartPath) { Open-Target $script:StartPath -AllowUnc }
             elseif ($TestOut) { Start-TestCapture }
         }
         'open' {
-            $target = if ($Msg.url) { ConvertFrom-FileUrl ([string]$Msg.url) } else { [string]$Msg.path }
+            $fromUrl = [bool]$Msg.url
+            $target = if ($fromUrl) { ConvertFrom-FileUrl ([string]$Msg.url) } else { [string]$Msg.path }
             if (-not $target) { Send-Notice 'error' 'That link does not point to a local file.'; return }
             $nav = if ($Msg.nav) { [string]$Msg.nav } else { 'push' }
-            Open-Target -Target $target -Anchor ([string]$Msg.anchor) -Find ([string]$Msg.find) -HitIndex ([int]$Msg.hitIndex) -Nav $nav
+            $allowUnc = $false
+            if (-not $fromUrl -and -not (Test-DevicePath $target) -and ($target -match '\A[/\\]{2}')) {
+                $tRoot = Get-UncRoot $target
+                $listRoot = if ($script:ListDir) { Get-UncRoot $script:ListDir } else { $null }
+                if ($script:OpenedPaths.Contains($target) -or (@($script:Settings.recent) -contains $target) -or ($tRoot -and $listRoot -and $tRoot -eq $listRoot)) {
+                    $allowUnc = $true
+                }
+            }
+            Open-Target -Target $target -Anchor ([string]$Msg.anchor) -Find ([string]$Msg.find) -HitIndex ([int]$Msg.hitIndex) -Nav $nav -AllowUnc:$allowUnc
         }
         'list'       { if ($Msg.dir) { Send-Files ([string]$Msg.dir) } }
         'search'     { if ($Msg.dir -and $Msg.query) { Search-Folder -Dir ([string]$Msg.dir) -Query ([string]$Msg.query) -Id ([int]$Msg.id) } }
-        'external'   { if ([string]$Msg.url -match '^(https?://|mailto:)') { Start-Process ([string]$Msg.url) } }
+        'external' {
+            $u = [string]$Msg.url
+            if ($u -match '\A(?:https?://|mailto:)[^\s"''<>`\x00-\x1f\x7f]+\z') { Start-Process -FilePath $u }
+        }
         'pick'       { Show-OpenDialog }
         'pickFolder' { Show-FolderDialog }
         'pdf'        { Save-Pdf }
@@ -563,9 +661,12 @@ function Initialize-Core {
                     $p = ConvertFrom-FileUrl $e.Request.Uri
                     if ($p) {
                         $mime = $script:ImageTypes[[IO.Path]::GetExtension($p).ToLowerInvariant()]
-                        if ($mime -and [IO.File]::Exists($p)) {
-                            $e.Response = New-Response ([IO.File]::ReadAllBytes($p)) 200 'OK' "Content-Type: $mime`r`nCache-Control: no-store`r`nX-Content-Type-Options: nosniff"
-                            return
+                        if ($mime) {
+                            $bytes = Read-RegularFileBytes $p $script:MaxFileBytes
+                            if ($null -ne $bytes) {
+                                $e.Response = New-Response $bytes 200 'OK' "Content-Type: $mime`r`nCache-Control: no-store`r`nX-Content-Type-Options: nosniff"
+                                return
+                            }
                         }
                     }
                 }
