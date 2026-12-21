@@ -154,11 +154,23 @@ and `~/.config/mdreader` on Linux.
   anything on your computer. Links and images that point at local files are removed, and the host
   program refuses local files while a web document is showing.
 - Markdown can contain raw HTML. It is rebuilt from an allowlist before display, and the page's
-  content security policy blocks any script that is not part of MD Reader itself.
+  content security policy blocks any script that is not part of MD Reader itself. Only the style
+  classes markdown itself produces are kept, so a document cannot dress itself up as part of the
+  MD Reader window.
 - Links to web pages open in your normal browser. Links to other markdown or text files open in
-  MD Reader. Links to anything else are only *shown* in the file manager, never run.
+  MD Reader. Links to anything else are only *shown* in the file manager, never run. Only plain
+  `http(s)` and `mailto` addresses are handed to the browser or mail program; one with spaces,
+  quotes or control characters in it is dropped.
 - Images load from the document's folder or over `https`. A page with remote images will contact
   that site when opened, the same as viewing it in a browser.
+- On Windows, a document cannot reach other computers through file sharing. An image or link
+  written as a share path (`\\server\share\...`) works only when the open document itself came
+  from that server; anything else is removed. Without this, opening a file from someone else
+  could make Windows offer your sign-in to a server the file names, with no click needed for an
+  image. Files you open yourself from a share (Open, drag and drop, the command line, Recent)
+  work as before.
+- Only ordinary files are read: documents up to 8 MB and images up to 64 MB. Device names and
+  special files such as a Linux FIFO are refused, so a planted one cannot hang the window.
 - On Linux the web view keeps no cookies, cache or site data on disk, and runs inside
   WebKitGTK's process sandbox.
 

@@ -22,9 +22,11 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -76,9 +78,13 @@ CSP = ("default-src 'none'; script-src mdr:; style-src mdr:; img-src mdr: https:
 
 THEMES = ('auto', 'light', 'sepia', 'dark', 'matrix')
 PAGE_PREFS = ('font', 'wide', 'sidebar', 'sidebarWidth', 'tab', 'sort', 'frontOpen')
-MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_FILE_BYTES = 8 * 1024 * 1024         # largest document, from disk or the web
+MAX_IMAGE_BYTES = 64 * 1024 * 1024       # largest image read from disk
 WEB_TIMEOUT = 20
 WEB_ACCEPT = 'text/markdown, text/x-markdown;q=0.9, text/plain;q=0.8, */*;q=0.5'
+# Web and mail addresses that may be handed to the desktop: no spaces, quotes or control characters,
+# so nothing that could turn into extra command-line arguments.
+EXTERNAL_URL_RX = re.compile(r'\A(?:https?://|mailto:)[^\s"<>`\x00-\x1f\x7f]+\Z', re.I)
 
 _echo_log = False
 
@@ -124,6 +130,41 @@ def save_settings(settings):
         log('settings not saved: {}'.format(ex))
 
 
+def read_regular_bytes(path, max_bytes=MAX_FILE_BYTES, head=None):
+    """The bytes of a regular file, or None when it is anything else (a FIFO, a device, a folder,
+    missing) or larger than max_bytes. With head, only that many leading bytes are read and the size
+    does not matter. Never blocks: a FIFO with nobody writing to it would otherwise hang the window."""
+    # Check the type before opening: opening some devices has side effects. fstat below re-checks the
+    # descriptor in case the path was swapped in between.
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+    except OSError:
+        return None
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (head is None and st.st_size > max_bytes):
+            os.close(fd)
+            return None
+        f = os.fdopen(fd, 'rb')
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        with f:
+            data = f.read(max_bytes + 1 if head is None else head)
+    except OSError:
+        return None
+    if head is None and len(data) > max_bytes:
+        return None
+    return data
+
+
 def decode_text(data, charset=None):
     """A byte order mark wins, then the character set a web server named, then UTF-8 with a Windows fallback."""
     if data.startswith(b'\xef\xbb\xbf'):
@@ -143,8 +184,10 @@ def decode_text(data, charset=None):
 
 
 def read_text_file(path):
-    with open(path, 'rb') as f:
-        return decode_text(f.read())
+    data = read_regular_bytes(path)
+    if data is None:
+        raise OSError('not a readable regular file within the size limit: ' + str(path))
+    return decode_text(data)
 
 
 def bytes_look_like_text(head):
@@ -152,11 +195,8 @@ def bytes_look_like_text(head):
 
 
 def looks_like_text(path):
-    try:
-        with open(path, 'rb') as f:
-            return bytes_look_like_text(f.read(4096))
-    except OSError:
-        return False
+    head = read_regular_bytes(path, head=4096)
+    return head is not None and bytes_look_like_text(head)
 
 
 def iso_time(timestamp):
@@ -210,9 +250,10 @@ def read_resource(uri):
     path = path_from_url(uri)
     if path:
         mime = IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
-        if mime and os.path.isfile(path):
-            with open(path, 'rb') as f:
-                return f.read(), mime
+        if mime:
+            data = read_regular_bytes(path, MAX_IMAGE_BYTES)
+            if data is not None:
+                return data, mime
     return None
 
 
@@ -994,7 +1035,7 @@ class App:
                 self.send(search_folder(str(msg['dir']), str(msg['query']), int(msg.get('id') or 0)))
         elif kind == 'external':
             url = str(msg.get('url') or '')
-            if re.match(r'(https?://|mailto:)', url):
+            if EXTERNAL_URL_RX.match(url):
                 Gio.AppInfo.launch_default_for_uri(url, None)
         elif kind == 'pick':
             self.later(self.pick_file)      # dialogs run their own loop, so not from inside this handler
@@ -1089,6 +1130,9 @@ class App:
     def open_document(self, path, anchor='', find='', hit_index=0, nav='push', refresh=False):
         st = os.stat(path)
         name = os.path.basename(path)
+        if not stat.S_ISREG(st.st_mode):
+            self.notice('error', '{} is not a regular file.'.format(name))
+            return
         if st.st_size > MAX_FILE_BYTES:
             self.notice('error', '{} is {:,.0f} MB - too large to render.'.format(name, st.st_size / 1048576))
             return
@@ -1650,6 +1694,31 @@ def basic_checks(with_gtk=True):
             'web addresses: helpers')
     except Exception as ex:
         add(False, 'web addresses: helpers', repr(ex))
+
+    try:
+        launch = ("https://en.wikipedia.org/wiki/Conway's_Game_of_Life", 'mailto:a@example.com?subject=Hi%20there')
+        refuse = ('https://example.com/a b', 'mailto:a@example.com" --attach "/etc/passwd', 'file:///etc/passwd', 'javascript:alert(1)',
+                  'https://example.com/x\ncalc', '/usr/bin/xterm')
+        add(all(EXTERNAL_URL_RX.match(u) for u in launch) and not any(EXTERNAL_URL_RX.match(u) for u in refuse),
+            'links: only plain web and mail addresses are handed to the desktop')
+    except Exception as ex:
+        add(False, 'links: only plain web and mail addresses are handed to the desktop', repr(ex))
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = os.path.join(tmp, 'a.md')
+            with open(plain, 'wb') as f:
+                f.write(b'0123456789')
+            ok = (read_regular_bytes(plain) == b'0123456789' and read_regular_bytes(plain, 5) is None
+                  and read_regular_bytes(plain, head=4) == b'0123' and read_regular_bytes(tmp) is None
+                  and read_regular_bytes(os.path.join(tmp, 'missing.md')) is None)
+            if hasattr(os, 'mkfifo'):
+                fifo = os.path.join(tmp, 'pipe.md')
+                os.mkfifo(fifo)            # opening this the plain way would wait for ever for a writer
+                ok = ok and read_regular_bytes(fifo) is None and not looks_like_text(fifo)
+        add(ok, 'files: only ordinary files within the size limit are read')
+    except Exception as ex:
+        add(False, 'files: only ordinary files within the size limit are read', repr(ex))
 
     try:
         tricky = '/tmp/a b/100% #1?/\u00fc.md'

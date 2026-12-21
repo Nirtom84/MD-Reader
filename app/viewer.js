@@ -160,10 +160,40 @@
   const isWebMarkdown = u => isWeb(u) && MD_PATH.test(u.pathname);
   const anchorOf = u => { try { return decodeURIComponent(u.hash.slice(1)); } catch { return u.hash.slice(1); } };
 
+  // The server of a Windows share address (/unc/server/share/...), lower-cased; null when the address
+  // is not a share; false when it is malformed or a device path (/unc/./..., /unc/?/...).
+  function uncServerFromUrl(u) {
+    let segs;
+    try {
+      segs = u.pathname.split('/').filter(Boolean).map(s => decodeURIComponent(s));
+    } catch { return false; }
+    if (!segs.length || segs[0].toLowerCase() !== 'unc') return null;
+    if (segs.length < 3 || /^[.?]/.test(segs[1])) return false;
+    return segs[1].toLowerCase();
+  }
+
+  // On Windows a document may only reach share paths on the server it was opened from. Reaching any
+  // other server would offer that server the user's Windows sign-in, without a click when it is an
+  // image. The host program enforces the same rule; this keeps such links from looking clickable.
+  function isAllowedLocalUrl(u, base) {
+    if (!IS_WINDOWS) return true;
+    const server = uncServerFromUrl(u);
+    if (server === null) return true;
+    if (server === false || !base) return false;
+    try {
+      const b = new URL(base);
+      return isLocal(b) && uncServerFromUrl(b) === server;
+    } catch { return false; }
+  }
+
   // An absolute path written into a document (C:\dir\x.png, \\server\share\x.png, /home/me/x.png).
   function localUrl(path) {
     let p = path.replace(/\\/g, '/');
-    if (IS_WINDOWS && p.startsWith('//')) p = '/unc/' + p.slice(2);
+    if (IS_WINDOWS && p.startsWith('//')) {
+      const rest = p.replace(/^\/+/, '');
+      if (!rest || /^[.?](?:\/|$)/.test(rest)) return null;
+      p = '/unc/' + rest;
+    }
     if (!p.startsWith('/')) p = '/' + p;
     return state.localRoot + p.split('/').map(s => (/^[A-Za-z]:$/.test(s) ? s : encodeURIComponent(s))).join('/');
   }
@@ -173,15 +203,32 @@
     const v = (raw || '').trim();
     if (!v) return null;
     try {
-      if (/^[A-Za-z]:[\\/]/.test(v) || v.startsWith('\\\\')) return new URL(localUrl(v));
-      if (/^file:/i.test(v)) {
+      let u = null;
+      if (/^[A-Za-z]:[\\/]/.test(v) || (IS_WINDOWS && v.startsWith('\\\\'))) {
+        const mapped = localUrl(v);
+        if (!mapped) return null;
+        u = new URL(mapped);
+      } else if (/^file:/i.test(v)) {
+        if (IS_WINDOWS && /^file:[/\\]{2,}[.?](?:[/\\]|$)/i.test(v)) return null;
         const f = new URL(v);
         let p = decodeURIComponent(f.pathname).replace(/^\/(?=[A-Za-z]:)/, '');
         if (f.host) p = '//' + f.host + p;
-        return new URL(localUrl(p));
+        const mapped = localUrl(p);
+        if (!mapped) return null;
+        u = new URL(mapped);
+      } else {
+        u = new URL(v, base);
       }
-      return new URL(v, base);
+      if (isLocal(u) && !isAllowedLocalUrl(u, base)) return null;
+      return u;
     } catch { return null; }
+  }
+
+  // Hands a web or mail address to the system's browser or mail program.
+  function openExternal(url) {
+    let href = '';
+    try { href = new URL(url).href; } catch { return; }
+    if (SAFE_EXTERNAL_URL.test(href)) post({ type: 'external', url: href });
   }
 
   const urlPath = u => {
@@ -214,6 +261,17 @@
     ol: ['start', 'type', 'reversed'], li: ['value'], details: ['open'], col: ['span'], colgroup: ['span'],
   };
   const DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,/i;
+  // Web and mail addresses that may be handed to the system: no spaces, quotes or control characters,
+  // so nothing that could turn into extra command-line arguments. The host programs check again.
+  const SAFE_EXTERNAL_URL = /^(?:https?:\/\/|mailto:)[^\s"<>`\x00-\x1f\x7f]+$/i;
+  const ALLOWED_CLASSES = new Set([
+    'contains-task-list', 'task-list-item',
+    'markdown-alert', 'markdown-alert-title',
+    'markdown-alert-note', 'markdown-alert-tip', 'markdown-alert-important', 'markdown-alert-warning', 'markdown-alert-caution',
+    'footnotes', 'footnotes-sep', 'footnotes-list', 'footnote-item', 'footnote-ref', 'footnote-backref', 'footnote-back-ref',
+    'header-anchor',
+  ]);
+  const isAllowedClass = c => ALLOWED_CLASSES.has(c) || /^language-[a-z0-9_.+#-]+$/i.test(c);
 
   function sanitizeInto(src, dst, base) {
     for (const node of src.childNodes) {
@@ -241,7 +299,7 @@
         if (!GLOBAL_ATTRS.has(name) && !allowed.includes(name)) continue;
         let value = attr.value;
         if (name === 'id' && /^mdr-/i.test(value)) continue;
-        if (name === 'class') value = value.split(/\s+/).filter(c => c && !/^mdr-/i.test(c)).join(' ');
+        if (name === 'class') value = value.split(/\s+/).filter(isAllowedClass).join(' ');
         if (value !== '' || name === 'open' || name === 'reversed') out.setAttribute(name, value);
       }
 
@@ -250,7 +308,7 @@
         if (raw.startsWith('#')) out.setAttribute('href', raw);
         else if (raw) {
           const u = resolveUrl(raw, base);
-          if (u && (isLocal(u) ? !state.web : isWeb(u) || u.protocol === 'mailto:')) {
+          if (u && (isLocal(u) ? !state.web : SAFE_EXTERNAL_URL.test(u.href))) {
             out.setAttribute('href', raw);
             if (!isLocal(u) && !isWebMarkdown(u)) out.classList.add('external');
             if (!out.title) out.title = isLocal(u) ? displayPath(u) : u.href;
@@ -965,7 +1023,7 @@
         state.pendingIndex = null;
         let action = null;
         if (m.path) action = { label: 'Show in folder', run: () => post({ type: 'reveal', path: m.path }) };
-        else if (m.url) action = { label: 'Open in browser', run: () => post({ type: 'external', url: m.url }) };
+        else if (m.url) action = { label: 'Open in browser', run: () => openExternal(m.url) };
         toast(m.text, { level: m.level, action });
         break;
       }
@@ -1003,9 +1061,9 @@
         if (u.href === here.href) { if (anchor) scrollToAnchor(anchor); return; }
       }
       if (isWebMarkdown(u)) post({ type: 'open', url: u.href, anchor, nav: 'push' });
-      else post({ type: 'external', url: full });
+      else openExternal(full);
     } else if (u.protocol === 'mailto:') {
-      post({ type: 'external', url: full });
+      openExternal(full);
     }
   });
   ui.content.addEventListener('auxclick', e => { if (e.target.closest('a')) e.preventDefault(); });
@@ -1047,7 +1105,7 @@
   ui.btnForward.addEventListener('click', () => go(1));
   ui.btnOpen.addEventListener('click', () => post({ type: 'pick' }));
   ui.btnEdit.addEventListener('click', () => post({ type: 'edit' }));
-  ui.btnBrowser.addEventListener('click', () => { if (state.web && state.doc) post({ type: 'external', url: state.doc.path }); });
+  ui.btnBrowser.addEventListener('click', () => { if (state.web && state.doc) openExternal(state.doc.path); });
   ui.btnWeb.addEventListener('click', () => openUrlBox(!urlBoxOpen()));
   ui.urlGo.addEventListener('click', submitUrl);
   ui.urlInput.addEventListener('keydown', e => {
